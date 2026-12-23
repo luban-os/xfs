@@ -761,8 +761,10 @@ Result<Directory> freeze(const Place& place, const Version& version) {
         if (!into) return std::unexpected(into.error());
         const auto listing = place.history->listing(version.tree);
         if (!listing) return std::unexpected(listing.error());
+        // A second name writes into what the store holds: only where the tree can be given out to be read.
         const auto placed = lay_out(*place.history, *listing, into->get(),
-                                    [](const std::string&, Kind) { return true; }, true);
+                                    [](const std::string&, Kind) { return true; },
+                                    volume_has(into->get(), kal::fs::attenuate));
         if (!placed) return std::unexpected(placed.error());
         if (!placed->unplaced.empty())
             return fail(Cause::unsupported, std::format("this volume cannot hold {} beside the names like it",
