@@ -43,9 +43,9 @@ public:
     // version is of one moment, or the call says the directory is being changed.
     Result<Recorded> record(kal_dir from, std::string label);
     // A branch at a version, and its writable directory. `carry_from`: the directory the carried
-    // names of the rules are copied from.
+    // names of the rules are copied from. `way`: how it is made, where that matters to the caller.
     Result<WorkingDirectory> derive(const Version& version, std::string_view branch, const Hidden& hidden = {},
-                                    std::optional<kal_dir> carry_from = std::nullopt, Way way = Way::apart);
+                                    std::optional<kal_dir> carry_from = std::nullopt, std::optional<Way> way = {});
     Result<WorkingDirectory> working(std::string_view branch);
     Result<std::vector<Change>> compare(const Version& before, const Version& after);
     Result<Merged> merge(const Version& base, const Version& ours, const Version& theirs, std::string label);
@@ -310,7 +310,7 @@ Result<Recorded> Scope::record(kal_dir from, std::string label) {
 }
 
 Result<WorkingDirectory> Scope::derive(const Version& version, std::string_view branch, const Hidden& hidden,
-                                       std::optional<kal_dir> carry_from, Way way) {
+                                       std::optional<kal_dir> carry_from, std::optional<Way> way) {
     const auto name = encoded(branch);
     if (!name) return std::unexpected(name.error());
     const std::shared_lock adding {place_.history->adding()};

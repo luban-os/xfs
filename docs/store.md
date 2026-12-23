@@ -110,10 +110,13 @@ only saves reading; and the directory that is worked in, in one of two forms:
 - a copy: `files/`, which is the directory given to who works in it;
 - kept apart: `kept/`, what the environment keeps of the changes (openkal's `kal_fs_dir_apart`), over a laid
   out version that is only read. The directory given to who works is a handle, which has no name in the
-  store and is made again from the two when the branch is opened. This form is used where the volume states
-  that it keeps changes apart. Of files that share their contents in a laid out version, one at most shares
-  them with the store, so that writing one does not write another. An environment may refuse to rename a
-  directory of the version inside such a branch; who needs that asks for a copy.
+  store and is made again from the two when the branch is opened. Of files that share their contents in a
+  laid out version, one at most shares them with the store, so that writing one does not write another.
+
+A copy is a directory like any other. In a branch kept apart an environment may refuse to rename a directory
+of the version, as between two volumes: `mv` copies then, `git mv` fails. So a version of at most 20,000 files
+and 256 MiB is copied, which takes some tenths of a second, and a larger one is branched apart where the
+volume states that it keeps changes apart. Who makes the branch may ask for either.
 
 ```
 luban-xfs-work 1

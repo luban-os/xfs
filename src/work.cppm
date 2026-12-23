@@ -18,11 +18,16 @@ struct Hidden {
     std::vector<std::string> only;         // when given, nothing else is there
 };
 
-// How a working directory was made. Apart: the version laid out once is read and what is changed is kept
-// apart by the environment, so that nothing is copied for a branch. Copying works everywhere, and is what
-// is done where the environment cannot keep changes apart. Apart, a directory of the version may not be
-// renamed everywhere.
+// How a working directory was made. A copy is a directory like any other in every respect, and is what is
+// made where the environment cannot keep changes apart. Apart, the version laid out once is read and what
+// is changed is kept beside it, so that nothing is copied for a branch, however large; but a directory of
+// the version may not be renamed everywhere, and a program that does not copy then (`git mv`) fails.
 enum class Way : std::uint8_t { copy, apart };
+
+// A version of no more than this is copied where nothing is asked for: it takes some tenths of a second, as
+// laying the version out for its first branch does. A larger one is branched apart.
+inline constexpr std::size_t   kCopiedFiles = 20'000;
+inline constexpr std::uint64_t kCopiedBytes = 256u << 20;
 
 enum class Why : std::uint8_t {
     hidden,       // made under a name that is not shown: the real one stays
@@ -65,7 +70,7 @@ struct Origin {
     Rules                  rules;
     Hidden                 hidden;
     std::optional<kal_dir> carry_from;    // the directory carried names are copied from
-    Way                    way { Way::apart };    // what may be done; `copy` asks for a copy
+    std::optional<Way>     way;           // asked for; nothing: as large as the version is
 };
 
 class WorkingDirectory {
@@ -700,6 +705,24 @@ Result<std::string> lay_frozen(History& history, kal_dir area, const ContentId& 
     return at;
 }
 
+// Whether a version is within what is copied unasked. It is looked at no further than that.
+Result<bool> copied_in_a_moment(History& history, const ContentId& tree) {
+    std::vector<ContentId> todo {tree};
+    std::size_t files = 0;
+    std::uint64_t bytes = 0;
+    while (!todo.empty() && files <= kCopiedFiles && bytes <= kCopiedBytes) {
+        const auto held = history.tree(todo.back());
+        if (!held) return std::unexpected(held.error());
+        todo.pop_back();
+        for (const auto& [_, entry] : (*held)->entries()) {
+            if (entry.kind == Kind::directory) todo.push_back(entry.content);
+            else ++files;
+            bytes += entry.size;
+        }
+    }
+    return files <= kCopiedFiles && bytes <= kCopiedBytes;
+}
+
 // What a branch made apart is shown of its version.
 Wanted shown(const View& view) {
     return [&view](const std::string& path, Kind kind) {
@@ -821,8 +844,14 @@ Result<WorkingDirectory> WorkingDirectory::derive(const Place& place, const Orig
         return std::unexpected(written.error());
 
     Cache index;
+    auto way = origin.way;
+    if (!way) {
+        const auto small = copied_in_a_moment(history, state->base.tree);
+        if (!small) return std::unexpected(small.error());
+        way = *small ? Way::copy : Way::apart;
+    }
     bool apart = false;
-    if (origin.way == Way::apart) {
+    if (way == Way::apart) {
         const auto made = state->derive_apart();
         if (!made) return std::unexpected(made.error());
         apart = *made;

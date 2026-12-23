@@ -88,7 +88,7 @@ Bench Xfs__WhatABranchCosts{"Xfs.WhatABranchCosts", tag{"bench"}, [] {
     };
     derive("derive.copy", xfs::Way::copy);
     // Apart where changes can be kept apart, after the version was laid out once; else a copy again.
-    derive("derive.default", xfs::Way::apart);
+    derive("derive.apart", xfs::Way::apart);
     // A version laid out for the first time, which the first branch kept apart waits for.
     const Dir changing = scratch("changing");
     fill(changing.get());
