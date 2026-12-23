@@ -444,11 +444,19 @@ E2E Xfs__ABranchKeptApartIsNotACopy{"Xfs.ABranchKeptApartIsNotACopy", tag{"deriv
     expect(said(must(work.changes()).changes) == changed);
     expect(must(other.changes()).changes.empty());
 
-    // While somebody still holds the directory it is not made a second time.
+    // While somebody still holds a directory of it, it is refused, or it is the very one they hold: there is never a
+    // second beside it.
+    const auto never_a_second = [&](const Dir& theirs, const std::string& at) {
+        const auto again = scope.working("agent");
+        if (!again) return again.error().cause == xfs::Cause::busy;
+        write(again->directory(), at + "met", "m");
+        const bool one = there(theirs.get(), "met");
+        remove(again->directory(), at + "met");
+        return one;
+    };
     Dir held = open(work.directory(), "dir");
     work = xfs::WorkingDirectory{};
-    const auto busy = scope.working("agent");
-    expect(!busy.has_value() && busy.error().cause == xfs::Cause::busy);
+    expect(never_a_second(held, "dir/"));
     held = Dir{};
     work = must(scope.working("agent"));
     expect(work.way() == Way::apart && said(must(work.changes()).changes) == changed);
@@ -456,7 +464,7 @@ E2E Xfs__ABranchKeptApartIsNotACopy{"Xfs.ABranchKeptApartIsNotACopy", tag{"deriv
     // Whoever holds it can give it back: the branch is open again, and is the same for both.
     Dir whole = open(work.directory(), ".");
     work = xfs::WorkingDirectory{};
-    expect(!scope.working("agent").has_value());
+    expect(never_a_second(whole, ""));
     work = must(scope.working("agent", xfs::Directory{open(whole.get(), ".").release()}));
     write(whole.get(), "new", "seen by both");
     expect(eq(read(work.directory(), "new"), std::string{"seen by both"}) && said(must(work.changes()).changes) == changed);

@@ -84,7 +84,8 @@ public:
 
     // A directory like any other: write in it, or grant it to a program that is started. Of a branch made
     // apart the handle is all there is: it has no name in the store, and is made again when the branch is
-    // opened, which is refused as busy while somebody still holds it.
+    // opened. While somebody still holds a directory of it that is refused as busy, or gives the one they hold:
+    // there is never a second beside it.
     kal_dir directory() const;
     const Version& base() const;    // what it is compared with
     Way way() const;
