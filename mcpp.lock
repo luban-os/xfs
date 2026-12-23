@@ -31,10 +31,9 @@ targets = ["aarch64-openkal", "x86_64-openkal"]
 
 [package."mcpplibs.openkal"]
 namespace = "mcpplibs"
-version = "0.27.1"
-source  = "index+mcpplibs@0.27.1"
-hash    = "fnv1a:ba89417e62e2e9d5"
-targets = ["x86_64-openkal"]
+version = "0.27.3"
+source  = "index+mcpplibs@0.27.3"
+hash    = "fnv1a:ba893f7e62e2e66f"
 
 [package."mcpplibs.openkal+bf2b373861055"]
 namespace = "mcpplibs"

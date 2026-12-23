@@ -3,19 +3,27 @@
 The versions of a directory: record what it holds, branch it, see what changed, merge it back.
 
 A part of [Luban OS](https://github.com/luban-os/luban), where every agent works on a branch of its own and
-your directory stays as it is until you take the changes. A C++23 module library over
+your directory stays as it is until you take the changes. C++23 module libraries over
 [openkal](https://github.com/openkal-org/openkal): one image runs on Linux, macOS and Windows.
 
-> **Status: in development.** Implemented and tested so far: the modules below. Recording, branching and
-> merging are being built on them.
+> **Status: in development.** A branch is a copy. The interface may change.
 
-| Module | What it holds |
+```cpp
+auto store = luban::xfs::Store::open(store_directory);          // import luban.xfs;
+auto scope = store->scope("project");
+auto first = scope->record(project_directory, "before");
+auto work  = scope->derive(first->version, "task-1");          // write in work->directory()
+auto done  = work->commit("the task");
+scope->write_back(done->version, project_directory, first->version);
+```
+
+| Package | What it does |
 |---|---|
-| `luban.xfs.content` | what bytes are called: SHA-256, with the algorithm in the name |
-| `luban.xfs.tree` | a directory as data: names, contents, times, the right to execute; written one way only |
-| `luban.xfs.compare` | what differs between two directories, by a walk that skips what is the same |
+| `luban.xfs` | records a directory, also one in use; branches it; lists, commits and merges changes; writes a version back; collects what nothing needs |
+| `luban.xfs-serve` (`modules/serve`) | answers FUSE requests about a directory, as bytes |
 
-`import luban.xfs;` brings them all.
+Every failure is a `std::expected` that says what happened and where. The format of the store is in
+[docs/store.md](docs/store.md).
 
 ## What it is not
 
@@ -24,9 +32,10 @@ your directory stays as it is until you take the changes. A C++23 module library
 - Not a replacement of git: git works in a branch as anywhere and notices nothing.
 - Not Linux's XFS. It installs no command that begins with `xfs_`.
 
-It knows nothing of [subos](https://github.com/luban-os/subos) (environments),
-[mvm](https://github.com/luban-os/mvm) (machines) or [ohal](https://github.com/luban-os/ohal) (devices);
-Luban puts them together.
+## What it does not hold
+
+Owners, permissions other than the right to execute, extended attributes, sockets, pipes and hard-link
+relations are not in a version. A rewrite that keeps a file's size and restores its time is not seen.
 
 ## Build and test
 
