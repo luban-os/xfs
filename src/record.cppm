@@ -136,8 +136,10 @@ bool same(const Scanned& a, const Scanned& b) {
     });
 }
 
+// Giving or taking the right to execute changes neither the size nor the time.
 bool unchanged(const Cached& was, const Info& is) {
-    return was.size == is.size && was.modified_ns == is.modified_ns && (!is.identified || was.identity == is.identity);
+    return was.size == is.size && was.modified_ns == is.modified_ns && (!is.identified || was.identity == is.identity)
+        && (!is.records_run || was.executable == is.executable);
 }
 
 // The contents of one file: named, and kept when asked. The size is the number of bytes there were.

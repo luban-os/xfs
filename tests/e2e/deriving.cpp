@@ -315,3 +315,27 @@ E2E Xfs__RandomWorkIsFoundAndKept{"Xfs.RandomWorkIsFoundAndKept", tag{"derive"},
         }
     }
 }};
+
+// Giving a file the right to execute changes neither its size nor its time.
+E2E Xfs__ARightGivenIsAChange{"Xfs.ARightGivenIsAChange", tag{"derive"}, clause{"XFS-CHANGES"}, [] {
+    World w;
+    if (!volume_has(w.project.get(), kal::fs::executable)) skip("this volume records no right to execute");
+    fill(w.project.get());
+    auto scope = w.scope();
+    const auto version = must(scope.record(w.project.get(), "first")).version;
+    auto work = must(scope.derive(version, "agent"));
+    set_executable(work.directory(), "src/a.cpp");
+    expect(said(must(work.changes()).changes) == Lines{"attributes src/a.cpp"});
+}};
+
+// A carried file takes the place of what the version holds under that name, all of it.
+E2E Xfs__ACarriedFileReplacesAllOfWhatWasRecorded{"Xfs.ACarriedFileReplacesAllOfWhatWasRecorded", tag{"derive"},
+                                                  clause{"XFS-RECORD-RULES"}, [] {
+    World w;
+    write(w.project.get(), ".env", "a long line that was recorded before the rules carried it\n");
+    const auto version = must(w.scope().record(w.project.get(), "first")).version;
+    write(w.project.get(), ".env", "short\n");
+    auto carrying = w.scope({{}, {".env"}, {}, 0});
+    auto work = must(carrying.derive(version, "agent", {}, w.project.get()));
+    expect(eq(read(work.directory(), ".env"), std::string{"short\n"}));
+}};

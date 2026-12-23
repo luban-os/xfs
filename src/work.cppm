@@ -343,7 +343,7 @@ Result<void> carry_over(kal_dir from, kal_dir into, const View& view, Cache& ind
             }
             auto source = File::open(from, path, kal::fs::open::read);
             if (!source) return std::unexpected(source.error());
-            auto target = File::open(into, path, kal::fs::open::write | kal::fs::open::create);
+            auto target = File::open(into, path, kal::fs::open::write | kal::fs::open::create | kal::fs::open::truncate);
             if (!target) return std::unexpected(target.error());
             ContentHash hash;
             std::vector<std::byte> piece(1 << 16);
