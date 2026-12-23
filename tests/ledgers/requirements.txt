@@ -15,3 +15,23 @@ XFS-TREE-TIMES
 # what differs between two directories is listed completely and in order, by a walk that does not read
 # the directories that hold the same
 XFS-COMPARE
+
+# a branch of a recorded directory looks as the directory did, times included, however it was made
+XFS-DERIVE
+
+# what is not shown to a branch is not listed as removed, and what is made under such a name, or changed
+# where only reading is meant, is said
+XFS-DERIVE-HIDDEN
+
+# a working directory's state is on the disk: it is found again after an end at any point
+XFS-WORK-SURVIVES
+
+# what changed in a working directory is listed completely at any time, and a commit records exactly it
+XFS-CHANGES
+
+# rules say what is not recorded, what is carried into a branch without entering the history, and what
+# alone is recorded; nothing carried reaches the store
+XFS-RECORD-RULES
+
+# a name is any bytes a volume takes, and a directory any depth
+XFS-NAMES

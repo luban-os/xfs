@@ -1,0 +1,465 @@
+// luban.xfs.store: one history of many directories -- what the caller opens, and what it asks.
+export module luban.xfs.store;
+
+import std;
+export import luban.xfs.merge;
+export import luban.xfs.work;
+export import luban.xfs.writeback;
+export import luban.xfs.disk;
+
+export namespace luban::xfs {
+
+struct Recorded {
+    Version           version;    // the one there was, when nothing changed
+    std::vector<Note> notes;
+};
+
+struct Merged {
+    Version               version;    // with `ours` where there is a conflict; no branch holds it yet
+    std::vector<Conflict> conflicts;
+};
+
+struct Amount {
+    std::uint64_t count { 0 };
+    std::uint64_t bytes { 0 };
+    bool operator==(const Amount&) const = default;
+};
+
+struct Usage {
+    Amount contents, trees, versions;    // what the histories hold, each thing once
+    Amount frozen;                       // files of the laid out versions (second names counted again)
+    std::vector<std::pair<std::string, Amount>> working;    // by scope/branch
+};
+
+struct Collected {
+    Amount contents, trees, versions;    // what was removed
+};
+
+// A directory with a history of its own. It is a handle on the store: copy it as wanted.
+class Scope {
+public:
+    // What `from` holds now, as a version after the last one recorded. Others may be writing: the
+    // version is of one moment, or the call says the directory is being changed.
+    Result<Recorded> record(kal_dir from, std::string label);
+    // A branch at a version, and its writable directory. `carry_from`: the directory the carried
+    // names of the rules are copied from.
+    Result<WorkingDirectory> derive(const Version& version, std::string_view branch, const Hidden& hidden = {},
+                                    std::optional<kal_dir> carry_from = std::nullopt);
+    Result<WorkingDirectory> working(std::string_view branch);
+    Result<std::vector<Change>> compare(const Version& before, const Version& after);
+    Result<Merged> merge(const Version& base, const Version& ours, const Version& theirs, std::string label);
+    Result<WrittenBack> write_back(const Version& version, kal_dir to, const Version& expected);
+    Result<Directory> freeze(const Version& version);
+
+    Result<Version> version(const ContentId& id);
+    Result<std::optional<Version>> recorded();    // the last record()
+    Result<std::optional<Version>> head(std::string_view branch);
+    Result<std::vector<std::string>> branches();
+    // Fails when the branch is not at `from`; nothing for `from`: the branch is new.
+    Result<void> move(std::string_view branch, const std::optional<Version>& from, const Version& to);
+    Result<void> drop(std::string_view branch);    // the branch and its working directory
+    Result<void> keep(std::string_view name, const Version& version);    // collect() leaves it
+    Result<void> release(std::string_view name);
+    // The bytes of the contents an entry names, a piece at a time.
+    Result<std::unique_ptr<Source>> content(const ContentId& id);
+
+private:
+    friend class Store;
+    Place       place_;
+    std::string name_;    // encoded
+    Rules       rules_;
+    std::string under(std::string_view kind, std::string_view name) const;
+};
+
+class Store {
+public:
+    // The store in `at`, or a new one in an empty directory. One writer at a time.
+    static Result<Store> open(kal_dir at);
+    // A store over a storage of the caller's; working directories and laid out versions go in `area`.
+    static Result<Store> with(std::shared_ptr<Storage> storage, kal_dir area);
+
+    Result<Scope> scope(std::string_view name, const Rules& rules = {});
+    // Removes what no branch, kept version or working directory needs.
+    Result<Collected> collect();
+    Result<Usage> usage();
+
+private:
+    Place place_;
+};
+
+}  // namespace luban::xfs
+
+module :private;
+
+namespace luban::xfs {
+
+namespace {
+
+// What keeps versions: branches, kept versions, what directories held before they were written, and
+// the records of directories.
+constexpr std::array<std::string_view, 4> kRoots {"scopes", "kept", "before", "recorded"};
+
+Result<std::string> encoded(std::string_view name) {
+    auto out = encode_name(name);
+    if (out.empty() || out.size() > 200)
+        return fail(Cause::invalid, std::format("`{}` cannot name a scope or a branch: empty or too long", name));
+    return out;
+}
+
+struct Marks {
+    std::set<ContentId> versions, trees, contents;
+};
+
+Result<void> mark_tree(History& history, const ContentId& root, Marks& marks) {
+    std::vector<ContentId> todo {root};
+    while (!todo.empty()) {
+        const auto id = std::move(todo.back());
+        todo.pop_back();
+        if (!marks.trees.insert(id).second) continue;
+        const auto tree = history.tree(id);
+        if (!tree) return std::unexpected(tree.error());
+        for (const auto& [_, entry] : (*tree)->entries()) {
+            if (entry.kind == Kind::directory) todo.push_back(entry.content);
+            else marks.contents.insert(entry.content);
+        }
+    }
+    return {};
+}
+
+// A version and those before it, `keep` of them along each line; 0: all there are.
+Result<void> mark(History& history, const ContentId& head, std::size_t keep, Marks& marks,
+                  std::map<ContentId, std::size_t>& nearest) {
+    std::vector<std::pair<ContentId, std::size_t>> todo {{head, 1}};
+    while (!todo.empty()) {
+        const auto [id, depth] = std::move(todo.back());
+        todo.pop_back();
+        const auto [at, added] = nearest.try_emplace(id, depth);
+        if (!added && at->second <= depth) continue;
+        at->second = depth;
+        const auto there = history.storage().size(Shelf::versions, id);
+        if (!there) return std::unexpected(there.error());
+        // A parent that was collected is where the history ends. A head that is not there is damage.
+        if (!*there && depth > 1) continue;
+        const auto version = history.version(id);
+        if (!version) return std::unexpected(version.error());
+        marks.versions.insert(id);
+        if (auto marked = mark_tree(history, version->tree, marks); !marked) return marked;
+        if (keep != 0 && depth >= keep) continue;
+        for (const auto& parent : version->parents) todo.emplace_back(parent, depth + 1);
+    }
+    return {};
+}
+
+Result<Marks> marks_of(const Place& place) {
+    History& history = *place.history;
+    Marks marks;
+    // By how many to keep: what is marked deeper for one line must not stop a shallower one.
+    std::map<std::size_t, std::map<ContentId, std::size_t>> nearest;
+    for (const auto root : kRoots) {
+        const auto names = history.storage().names(root);
+        if (!names) return std::unexpected(names.error());
+        for (const auto& name : *names) {
+            const auto head = history.head(name);
+            if (!head) return std::unexpected(head.error());
+            if (!*head) continue;
+            const auto from = root.size() + 1;
+            const auto scope = name.substr(from, name.find('/', from) - from);
+            std::size_t keep = 0;
+            const auto rule = history.storage().read("rules/" + scope);
+            if (!rule) return std::unexpected(rule.error());
+            if (*rule && root == "scopes")
+                std::from_chars((*rule)->data(), (*rule)->data() + (*rule)->size(), keep);
+            if (auto marked = mark(history, **head, keep, marks, nearest[keep]); !marked)
+                return std::unexpected(marked.error());
+        }
+    }
+    const auto bases = working_bases(place);
+    if (!bases) return std::unexpected(bases.error());
+    for (const auto& base : *bases)
+        if (auto marked = mark(history, base, 1, marks, nearest[1]); !marked) return std::unexpected(marked.error());
+    return marks;
+}
+
+Result<Amount> sweep(Storage& storage, Shelf shelf, const std::set<ContentId>& kept) {
+    const auto all = storage.list(shelf);
+    if (!all) return std::unexpected(all.error());
+    Amount gone;
+    for (const auto& id : *all) {
+        if (kept.contains(id)) continue;
+        const auto size = storage.size(shelf, id);
+        if (!size) return std::unexpected(size.error());
+        if (auto removed = storage.remove(shelf, id); !removed) return std::unexpected(removed.error());
+        ++gone.count;
+        gone.bytes += size->value_or(0);
+    }
+    return gone;
+}
+
+Result<Amount> held(Storage& storage, Shelf shelf) {
+    const auto all = storage.list(shelf);
+    if (!all) return std::unexpected(all.error());
+    Amount out;
+    for (const auto& id : *all) {
+        const auto size = storage.size(shelf, id);
+        if (!size) return std::unexpected(size.error());
+        ++out.count;
+        out.bytes += size->value_or(0);
+    }
+    return out;
+}
+
+// The files beneath a directory, if it is there.
+Result<Amount> files_beneath(kal_dir base, const std::string& at) {
+    Amount out;
+    const auto info = look(base, at);
+    if (!info) return std::unexpected(info.error());
+    if (info->node != Node::directory) return out;
+    std::vector<std::string> todo {at};
+    while (!todo.empty()) {
+        const auto directory = std::move(todo.back());
+        todo.pop_back();
+        const auto names = list(base, directory);
+        // What a program is removing while this counts it is not counted.
+        if (!names && names.error().cause == Cause::not_found) continue;
+        if (!names) return std::unexpected(names.error());
+        for (const auto& [name, what] : *names) {
+            if (what.node == Node::directory) todo.push_back(directory + "/" + name);
+            else if (what.node == Node::file) ++out.count, out.bytes += what.size;
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+std::string Scope::under(std::string_view kind, std::string_view name) const {
+    return std::format("{}/{}/{}", kind, name_, encode_name(name));
+}
+
+Result<Recorded> Scope::record(kal_dir from, std::string label) {
+    History& history = *place_.history;
+    const auto cache_name = "cache/" + name_;
+    const auto cached = history.storage().read(cache_name);
+    if (!cached) return std::unexpected(cached.error());
+    const Patterns skip {rules_.skip, !volume_has(from, kal::fs::case_sensitive)};
+    const Patterns carry {rules_.carry, !volume_has(from, kal::fs::case_sensitive)};
+    const Patterns only {rules_.only, false, true};
+    const Classify choose = [&](std::string_view path, Node node) {
+        // Never read into the store, and no version says they are there.
+        if (skip.match(path) || carry.match(path)) return Take::ignore;
+        if (only.empty() || only.match(path) || (node == Node::directory && only.may_match_beneath(path)))
+            return Take::record;
+        return Take::ignore;
+    };
+    auto taken = snapshot(history, from, choose, decode_cache(cached->value_or("")));
+    if (!taken) return std::unexpected(taken.error());
+    const auto tree = history.put_listing(taken->listing);
+    if (!tree) return std::unexpected(tree.error());
+    const auto ref = "recorded/" + name_;
+    const auto last = history.head(ref);
+    if (!last) return std::unexpected(last.error());
+    std::optional<Version> version;
+    if (*last) {
+        auto before = history.version(**last);
+        if (!before) return std::unexpected(before.error());
+        if (before->tree == *tree) version = std::move(*before);
+    }
+    if (!version) {
+        auto made = history.put_version(*tree, *last ? std::vector{**last} : std::vector<ContentId>{}, std::move(label));
+        if (!made) return std::unexpected(made.error());
+        if (auto moved = history.move(ref, *last, made->id); !moved) return std::unexpected(moved.error());
+        version = std::move(*made);
+    }
+    const auto next = encode_cache(taken->cache);
+    if (next != cached->value_or("")) {
+        if (auto saved = history.storage().write(cache_name, next); !saved) return std::unexpected(saved.error());
+    }
+    return Recorded{std::move(*version), std::move(taken->notes)};
+}
+
+Result<WorkingDirectory> Scope::derive(const Version& version, std::string_view branch, const Hidden& hidden,
+                                       std::optional<kal_dir> carry_from) {
+    const auto name = encoded(branch);
+    if (!name) return std::unexpected(name.error());
+    return WorkingDirectory::derive(place_, {name_, *name, version, rules_, hidden, carry_from});
+}
+
+Result<WorkingDirectory> Scope::working(std::string_view branch) {
+    const auto name = encoded(branch);
+    if (!name) return std::unexpected(name.error());
+    return WorkingDirectory::open(place_, name_, *name);
+}
+
+Result<std::vector<Change>> Scope::compare(const Version& before, const Version& after) {
+    std::optional<Error> failed;
+    const TreeSource source = [&](const ContentId& id) -> std::shared_ptr<const Tree> {
+        auto tree = place_.history->tree(id);
+        if (tree) return *tree;
+        failed = tree.error();
+        return nullptr;
+    };
+    auto changes = xfs::compare(source, before.tree, after.tree);
+    if (!changes) return std::unexpected(failed.value_or(Error{Cause::damaged, "a tree is missing"}));
+    return std::move(*changes);
+}
+
+Result<Merged> Scope::merge(const Version& base, const Version& ours, const Version& theirs, std::string label) {
+    auto merged = merge_trees(*place_.history, base.tree, ours.tree, theirs.tree);
+    if (!merged) return std::unexpected(merged.error());
+    auto version = place_.history->put_version(merged->tree, {ours.id, theirs.id}, std::move(label));
+    if (!version) return std::unexpected(version.error());
+    return Merged{std::move(*version), std::move(merged->conflicts)};
+}
+
+Result<WrittenBack> Scope::write_back(const Version& version, kal_dir to, const Version& expected) {
+    return xfs::write_back(*place_.history, to, {version, expected, rules_, "before/" + name_});
+}
+
+Result<Directory> Scope::freeze(const Version& version) { return xfs::freeze(place_, version); }
+
+Result<Version> Scope::version(const ContentId& id) { return place_.history->version(id); }
+
+Result<std::optional<Version>> Scope::recorded() {
+    const auto head = place_.history->head("recorded/" + name_);
+    if (!head) return std::unexpected(head.error());
+    if (!*head) return std::nullopt;
+    auto version = place_.history->version(**head);
+    if (!version) return std::unexpected(version.error());
+    return std::optional{std::move(*version)};
+}
+
+Result<std::optional<Version>> Scope::head(std::string_view branch) {
+    const auto id = place_.history->head(under("scopes", branch));
+    if (!id) return std::unexpected(id.error());
+    if (!*id) return std::nullopt;
+    auto version = place_.history->version(**id);
+    if (!version) return std::unexpected(version.error());
+    return std::optional{std::move(*version)};
+}
+
+Result<std::vector<std::string>> Scope::branches() {
+    const auto under_ = "scopes/" + name_;
+    const auto names = place_.history->storage().names(under_);
+    if (!names) return std::unexpected(names.error());
+    std::vector<std::string> out;
+    for (const auto& name : *names) out.push_back(decode_name(name.substr(under_.size() + 1)));
+    std::ranges::sort(out);
+    return out;
+}
+
+Result<void> Scope::move(std::string_view branch, const std::optional<Version>& from, const Version& to) {
+    const auto name = encoded(branch);
+    if (!name) return std::unexpected(name.error());
+    return place_.history->move(under("scopes", branch), from ? std::optional{from->id} : std::nullopt, to.id);
+}
+
+Result<void> Scope::drop(std::string_view branch) {
+    const auto name = encoded(branch);
+    if (!name) return std::unexpected(name.error());
+    const auto at = "work/" + name_ + "/" + *name;
+    const auto info = look(place_.area->get(), at);
+    if (!info) return std::unexpected(info.error());
+    if (info->node == Node::directory) {
+        // Refused while it is open: opening takes its lock.
+        if (volume_has(place_.area->get(), kal::fs::locks)) {
+            auto lock = File::open(place_.area->get(), at + "/lock",
+                                   kal::fs::open::read | kal::fs::open::write | kal::fs::open::create);
+            if (!lock) return std::unexpected(lock.error());
+            if (kal::fs::lock_range(lock->get(), 0, 0, kal::fs::lock::exclusive) != kal_ok)
+                return fail(Cause::busy, "the branch's working directory is open");
+        }
+        if (auto removed = remove_all(place_.area->get(), at); !removed) return removed;
+    }
+    return place_.history->storage().erase(under("scopes", branch));
+}
+
+Result<void> Scope::keep(std::string_view name, const Version& version) {
+    if (auto ok = encoded(name); !ok) return std::unexpected(ok.error());
+    return place_.history->storage().write(under("kept", name), version.id.text());
+}
+
+Result<void> Scope::release(std::string_view name) { return place_.history->storage().erase(under("kept", name)); }
+
+Result<std::unique_ptr<Source>> Scope::content(const ContentId& id) { return place_.history->content(id); }
+
+Result<Store> Store::open(kal_dir at) {
+    auto storage = directory_storage(at);
+    if (!storage) return std::unexpected(storage.error());
+    return with(std::move(*storage), at);
+}
+
+Result<Store> Store::with(std::shared_ptr<Storage> storage, kal_dir area) {
+    auto held = open_directory(area, "");
+    if (!held) return std::unexpected(held.error());
+    Store store;
+    store.place_ = {std::make_shared<History>(std::move(storage)), std::make_shared<const Directory>(std::move(*held))};
+    return store;
+}
+
+Result<Scope> Store::scope(std::string_view name, const Rules& rules) {
+    const auto part = encoded(name);
+    if (!part) return std::unexpected(part.error());
+    Scope scope;
+    scope.place_ = place_;
+    scope.name_  = *part;
+    scope.rules_ = rules;
+    // How much to keep is wanted when nobody has the scope in hand.
+    const auto keep = std::to_string(rules.keep);
+    const auto kept = place_.history->storage().read("rules/" + *part);
+    if (!kept) return std::unexpected(kept.error());
+    if (*kept != keep) {
+        if (auto written = place_.history->storage().write("rules/" + *part, keep); !written)
+            return std::unexpected(written.error());
+    }
+    return scope;
+}
+
+Result<Collected> Store::collect() {
+    // Everything is marked before anything goes: a history that cannot be read loses nothing.
+    const auto marks = marks_of(place_);
+    if (!marks) return std::unexpected(marks.error());
+    const kal_dir area = place_.area->get();
+    const auto frozen = look(area, "frozen");
+    if (!frozen) return std::unexpected(frozen.error());
+    if (frozen->node == Node::directory) {
+        // Laid out versions are made again when asked for, and their second names hold the contents.
+        if (auto cleared = remove_all(area, "frozen"); !cleared) return std::unexpected(cleared.error());
+    }
+    Storage& storage = place_.history->storage();
+    Collected out;
+    // What names goes before what is named.
+    for (const auto& [shelf, kept, amount] : {std::tuple{Shelf::versions, &marks->versions, &out.versions},
+                                              std::tuple{Shelf::trees, &marks->trees, &out.trees},
+                                              std::tuple{Shelf::contents, &marks->contents, &out.contents}}) {
+        const auto gone = sweep(storage, shelf, *kept);
+        if (!gone) return std::unexpected(gone.error());
+        *amount = *gone;
+        place_.history->forget();
+    }
+    return out;
+}
+
+Result<Usage> Store::usage() {
+    Storage& storage = place_.history->storage();
+    Usage out;
+    for (const auto& [shelf, amount] : {std::pair{Shelf::contents, &out.contents}, std::pair{Shelf::trees, &out.trees},
+                                        std::pair{Shelf::versions, &out.versions}}) {
+        const auto one = held(storage, shelf);
+        if (!one) return std::unexpected(one.error());
+        *amount = *one;
+    }
+    const kal_dir area = place_.area->get();
+    const auto frozen = files_beneath(area, "frozen");
+    if (!frozen) return std::unexpected(frozen.error());
+    out.frozen = *frozen;
+    const auto working = working_directories(area);
+    if (!working) return std::unexpected(working.error());
+    for (const auto& [scope, branch] : *working) {
+        const auto amount = files_beneath(area, "work/" + scope + "/" + branch + "/files");
+        if (!amount) return std::unexpected(amount.error());
+        out.working.emplace_back(decode_name(scope) + "/" + decode_name(branch), *amount);
+    }
+    return out;
+}
+
+}  // namespace luban::xfs

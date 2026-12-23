@@ -15,12 +15,28 @@ public:
     static ContentId of(std::string_view bytes);
     static std::optional<ContentId> parse(std::string_view text);    // nothing when it is not one
 
+    static ContentId from(const std::array<std::uint32_t, 8>& digest);    // of a SHA-256 digest
     const std::string& text() const { return text_; }
     bool empty() const { return text_.empty(); }
     auto operator<=>(const ContentId&) const = default;
 
 private:
     std::string text_;
+};
+
+// The same name, for bytes that arrive a piece at a time: a file of any length is named without ever
+// being held whole.
+class ContentHash {
+public:
+    void update(std::span<const std::byte> bytes);
+    ContentId finish() const;                                        // of all given so far
+    std::uint64_t length() const { return length_; }
+
+private:
+    std::array<std::uint32_t, 8> state_ {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                                         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    std::array<std::uint8_t, 64> part_ {};
+    std::uint64_t                length_ { 0 };
 };
 
 }  // namespace luban::xfs
@@ -63,44 +79,52 @@ void block(std::array<std::uint32_t, 8>& state, std::span<const std::uint8_t, 64
     for (std::size_t i = 0; i < 8; ++i) state[i] += add[i];
 }
 
-std::array<std::uint32_t, 8> sha256(std::span<const std::byte> bytes) {
-    std::array<std::uint32_t, 8> state {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                                        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-    std::array<std::uint8_t, 64> part;
-    const auto fill = [&](std::span<const std::byte> from) {
-        std::ranges::transform(from, part.begin(), [](std::byte b) { return std::to_integer<std::uint8_t>(b); });
-    };
-    auto rest = bytes;
-    for (; rest.size() >= part.size(); rest = rest.subspan(part.size())) {
-        fill(rest.first(part.size()));
-        block(state, part);
-    }
-    // The last block: a one bit, zeros, and the length in bits in its last eight bytes.
-    part.fill(0);
-    fill(rest);
-    part[rest.size()] = 0x80;
-    if (rest.size() >= 56) {
-        block(state, part);
-        part.fill(0);
-    }
-    const auto bits = std::uint64_t{bytes.size()} * 8;
-    for (std::size_t i = 0; i < 8; ++i) part[63 - i] = static_cast<std::uint8_t>(bits >> (8 * i));
-    block(state, part);
-    return state;
-}
-
 constexpr std::string_view kAlgorithm = "sha256:";
 
 }  // namespace
 
+void ContentHash::update(std::span<const std::byte> bytes) {
+    for (std::size_t used = length_ % part_.size(); !bytes.empty(); used = 0) {
+        const auto taken = std::min(bytes.size(), part_.size() - used);
+        std::ranges::transform(bytes.first(taken), part_.begin() + static_cast<std::ptrdiff_t>(used),
+                               [](std::byte b) { return std::to_integer<std::uint8_t>(b); });
+        length_ += taken;
+        bytes = bytes.subspan(taken);
+        if (used + taken == part_.size()) block(state_, part_);
+    }
+}
+
+ContentId ContentHash::finish() const {
+    // The last block: a one bit, zeros, and the length in bits in its last eight bytes.
+    auto state = state_;
+    auto part  = part_;
+    const auto used = static_cast<std::size_t>(length_ % part.size());
+    std::fill(part.begin() + static_cast<std::ptrdiff_t>(used), part.end(), std::uint8_t{0});
+    part[used] = 0x80;
+    if (used >= 56) {
+        block(state, part);
+        part.fill(0);
+    }
+    const auto bits = length_ * 8;
+    for (std::size_t i = 0; i < 8; ++i) part[63 - i] = static_cast<std::uint8_t>(bits >> (8 * i));
+    block(state, part);
+    return ContentId::from(state);
+}
+
 ContentId ContentId::of(std::span<const std::byte> bytes) {
-    ContentId id;
-    id.text_ = kAlgorithm;
-    for (const auto word : sha256(bytes)) id.text_ += std::format("{:08x}", word);
-    return id;
+    ContentHash hash;
+    hash.update(bytes);
+    return hash.finish();
 }
 
 ContentId ContentId::of(std::string_view bytes) { return of(std::as_bytes(std::span{bytes})); }
+
+ContentId ContentId::from(const std::array<std::uint32_t, 8>& digest) {
+    ContentId id;
+    id.text_ = kAlgorithm;
+    for (const auto word : digest) id.text_ += std::format("{:08x}", word);
+    return id;
+}
 
 std::optional<ContentId> ContentId::parse(std::string_view text) {
     if (text.size() != kAlgorithm.size() + 64 || !text.starts_with(kAlgorithm)) return std::nullopt;

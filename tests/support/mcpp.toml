@@ -1,0 +1,20 @@
+# What the tests of this repository share: a case's own directory as openkal gives it, and files in it
+# said in a line. It reaches files through openkal itself and not through luban.xfs, so it can judge it.
+[package]
+namespace   = "luban"
+name        = "xfs-test-support"
+version     = "0.1.0"
+description = "What the tests of luban.xfs share"
+license     = "Apache-2.0"
+
+[targets.xfs-test-support]
+kind = "lib"
+
+[build]
+sources = ["support.cppm"]
+
+[dependencies]
+mcpplibs.openkal = ">=0.27.1, <0.28.0"
+mcpplibs.mtest   = "0.11.6"
+# Where the temporary directory of a case is among the directories openkal gives.
+mcpplibs.os      = ">=0.4.14, <0.5.0"

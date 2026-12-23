@@ -1,0 +1,317 @@
+// luban.xfs: a directory recorded, a branch of it worked in, and what changed -- every way of deriving
+// runs this same set.
+import std;
+import luban.xfs;
+import luban.xfs.test.support;
+import mcpplibs.mtest;
+
+using namespace mcpplibs::mtest;
+using namespace support;
+namespace xfs = luban::xfs;
+using xfs::Way, xfs::Hidden, xfs::Rules;
+
+namespace {
+
+constexpr std::array kWays {Way::copy};
+
+Lines said(const std::vector<xfs::Change>& changes) {
+    Lines out;
+    for (const auto& c : changes) out.push_back(std::format("{} {}", xfs::name_of(c.what), c.path));
+    return out;
+}
+
+Lines said(const std::vector<xfs::Refused>& refused) {
+    Lines out;
+    for (const auto& r : refused) out.push_back(std::format("{} {}", xfs::name_of(r.why), r.path));
+    return out;
+}
+
+// A store and a project directory of the case's own.
+struct World {
+    Dir store_at = scratch("store");
+    Dir project  = scratch("project");
+    xfs::Store     store    = must(xfs::Store::open(store_at.get()));
+
+    xfs::Scope scope(const Rules& rules = {}) { return must(store.scope("project", rules)); }
+    void reopen() {
+        store = xfs::Store{};
+        store = must(xfs::Store::open(store_at.get()));
+    }
+};
+
+void fill(kal_dir at) {
+    write(at, "README", "hello\n");
+    write(at, "src/a.cpp", "int a;\n");
+    write(at, "src/b.cpp", "int b;\n");
+    write(at, "tests/t.cpp", "test\n");
+    write(at, ".env", "KEY=secret\n");
+    write(at, "secrets/key", "k\n");
+    write(at, "cache/big", "cached\n");
+    set_time(at, "src/a.cpp", 1'000'000'000'000'000'000);
+}
+
+}  // namespace
+
+E2E Xfs__ABranchLooksAsTheDirectoryDid{"Xfs.ABranchLooksAsTheDirectoryDid", tag{"derive"}, clause{"XFS-DERIVE"}, [] {
+    for (const auto way : kWays) {
+        World w;
+        fill(w.project.get());
+        make_dirs(w.project.get(), "empty");
+        if (volume_has(w.project.get(), kal::fs::make_links)) make_link(w.project.get(), "link", "src/a.cpp");
+        if (volume_has(w.project.get(), kal::fs::executable)) {
+            write(w.project.get(), "run.sh", "true\n");
+            set_executable(w.project.get(), "run.sh");
+        }
+        auto scope = w.scope();
+        const auto version = must(scope.record(w.project.get(), "first")).version;
+        auto work = must(scope.derive(version, "agent"));
+        expect(work.way() == way);
+        expect(eq(said(shape(work.directory())), said(shape(w.project.get()))));
+        // A build tool decides by the time what to compile again.
+        for (const auto* path : {"README", "src/a.cpp", "src/b.cpp"})
+            expect(eq(node(work.directory(), path).modified, node(w.project.get(), path).modified))
+                << path;
+        expect(must(work.changes()).changes.empty());
+        const auto committed = must(work.commit("nothing"));
+        expect(committed.version == version && committed.changes.empty());
+        expect(must(scope.head("agent")) == std::optional{version});
+    }
+}};
+
+E2E Xfs__WhatChangedIsListedAndCommitted{"Xfs.WhatChangedIsListedAndCommitted", tag{"derive"}, clause{"XFS-CHANGES"}, [] {
+    for ([[maybe_unused]] const auto way : kWays) {
+        World w;
+        fill(w.project.get());
+        auto scope = w.scope();
+        const auto version = must(scope.record(w.project.get(), "first")).version;
+        const auto before = shape(w.project.get());
+        auto work = must(scope.derive(version, "agent"));
+        const auto at = work.directory();
+        write(at, "src/a.cpp", "int a = 1;\n");
+        write(at, "src/new.cpp", "new\n");
+        remove(at, "src/b.cpp");
+        remove(at, "tests");
+        write(at, "tests", "a file now\n");
+        set_time(at, "README", 123'000'000'000);
+        const Lines expected {"attributes README", "changed src/a.cpp", "removed src/b.cpp", "added src/new.cpp",
+                              "replaced tests", "removed tests/t.cpp"};
+        expect(said(must(work.changes()).changes) == expected);
+        // Asking changes nothing.
+        expect(said(must(work.changes()).changes) == expected);
+        const auto committed = must(work.commit("run 1"));
+        expect(said(committed.changes) == expected);
+        expect(committed.version.parents == std::vector{version.id} && committed.version.label == "run 1");
+        expect(said(must(scope.compare(version, committed.version))) == expected);
+        expect(must(scope.head("agent")) == std::optional{committed.version});
+        expect(must(work.changes()).changes.empty());
+        // The directory it was recorded from is as it was.
+        expect(eq(said(shape(w.project.get())), said(before)));
+    }
+}};
+
+E2E Xfs__HiddenNamesAreNotThereAndNotRemoved{"Xfs.HiddenNamesAreNotThereAndNotRemoved", tag{"derive"},
+                                             clause{"XFS-DERIVE-HIDDEN"}, [] {
+    for ([[maybe_unused]] const auto way : kWays) {
+        World w;
+        fill(w.project.get());
+        auto scope = w.scope();
+        const auto version = must(scope.record(w.project.get(), "first")).version;
+        auto work = must(scope.derive(version, "agent", Hidden{{".env", "secrets"}, {"tests"}, {}}));
+        const auto at = work.directory();
+        expect(!there(at, ".env") && !there(at, "secrets") && there(at, "tests/t.cpp"));
+        expect(must(work.changes()).changes.empty() && must(work.changes()).refused.empty());
+
+        // Made under hidden names, and written where only reading is meant.
+        write(at, ".env", "mine\n");
+        write(at, "secrets/other", "x\n");
+        write(at, "tests/t.cpp", "weakened\n");
+        write(at, "tests/extra.cpp", "extra\n");
+        write(at, "src/a.cpp", "changed\n");
+        const auto changes = must(work.changes());
+        expect(said(changes.changes) == Lines{"changed src/a.cpp"});
+        expect(said(changes.refused) == Lines{"hidden .env", "hidden secrets", "read-only tests/extra.cpp",
+                                              "read-only tests/t.cpp"});
+        const auto committed = must(work.commit("run"));
+        expect(said(must(scope.compare(version, committed.version))) == Lines{"changed src/a.cpp"});
+        // What was left out stays where the program put it.
+        expect(eq(read(at, "tests/t.cpp"), std::string{"weakened\n"}) && eq(read(at, ".env"), std::string{"mine\n"}));
+
+        // Seen only what is listed.
+        auto narrow = must(scope.derive(version, "narrow", Hidden{{}, {}, {"src/a.cpp", "tests"}}));
+        expect(eq(said(shape(narrow.directory())), std::string{"src = d\nsrc/a.cpp = f int a;\n\ntests = d\ntests/t.cpp = f test\n\n"}));
+        expect(must(narrow.changes()).changes.empty());
+        write(narrow.directory(), "other", "x");
+        expect(said(must(narrow.changes()).refused) == Lines{"hidden other"});
+        expect(must(narrow.changes()).changes.empty());
+
+        // A directory that goes keeps what was not shown in it.
+        write(w.project.get(), "mixed/kept", "k");
+        write(w.project.get(), "mixed/shown", "s");
+        const auto second = must(scope.record(w.project.get(), "second")).version;
+        auto gone = must(scope.derive(second, "gone", Hidden{{"mixed/kept"}, {}, {}}));
+        remove(gone.directory(), "mixed");
+        write(gone.directory(), "mixed", "now a file");
+        const auto taken = must(gone.changes());
+        expect(said(taken.changes) == Lines{"removed mixed/shown"});
+        expect(said(taken.refused) == Lines{"hidden mixed"});
+    }
+}};
+
+E2E Xfs__CarriedNamesAreInTheBranchAndNotInTheHistory{"Xfs.CarriedNamesAreInTheBranchAndNotInTheHistory", tag{"derive"},
+                                                      clause{"XFS-RECORD-RULES"}, [] {
+    World w;
+    fill(w.project.get());
+    auto scope = w.scope({{"cache"}, {".env", "secrets"}, {}, 0});
+    const auto version = must(scope.record(w.project.get(), "first")).version;
+    expect(!scope.derive(version, "none").has_value()) << "there is nothing to carry from";
+    auto work = must(scope.derive(version, "agent", {}, w.project.get()));
+    const auto at = work.directory();
+    expect(there(at, ".env") && eq(read(at, "secrets/key"), std::string{"k\n"}) && !there(at, "cache"));
+    expect(must(work.changes()).changes.empty() && must(work.changes()).refused.empty());
+    write(at, ".env", "KEY=other\n");
+    write(at, "secrets/new", "n");
+    write(at, "cache/x", "x");
+    write(at, "src/a.cpp", "changed\n");
+    const auto committed = must(work.commit("run"));
+    expect(said(committed.changes) == Lines{"changed src/a.cpp"});
+    expect(said(committed.refused) == Lines{"carried .env", "carried secrets/new"});
+    // No secret reached the store, not even the changed one.
+    for (const auto* secret : {"KEY=secret\n", "KEY=other\n", "k\n", "n"}) {
+        const auto source = scope.content(xfs::ContentId::of(secret));
+        expect(!source.has_value()) << secret;
+    }
+    expect(said(must(work.changes()).refused) == said(committed.refused));
+}};
+
+E2E Xfs__AWorkingDirectorySurvivesAnEnd{"Xfs.AWorkingDirectorySurvivesAnEnd", tag{"derive"}, clause{"XFS-WORK-SURVIVES"}, [] {
+    World w;
+    fill(w.project.get());
+    const Hidden hidden {{".env"}, {"tests"}, {}};
+    xfs::Version version;
+    {
+        auto scope = w.scope();
+        version = must(scope.record(w.project.get(), "first")).version;
+        auto work = must(scope.derive(version, "agent", hidden));
+        write(work.directory(), "src/a.cpp", "half way\n");
+        write(work.directory(), ".env", "mine");
+        const auto second = scope.working("agent");
+        expect(!second.has_value() && second.error().cause == xfs::Cause::busy) << "a branch is open once";
+        expect(!scope.drop("agent").has_value());
+    }
+    w.reopen();
+    auto scope = w.scope();
+    const auto again = scope.derive(version, "agent", hidden);
+    expect(!again.has_value() && again.error().cause == xfs::Cause::exists);
+    auto work = must(scope.working("agent"));
+    expect(work.base() == version);
+    expect(eq(read(work.directory(), "src/a.cpp"), std::string{"half way\n"}));
+    expect(said(must(work.changes()).changes) == Lines{"changed src/a.cpp"});
+    expect(said(must(work.changes()).refused) == Lines{"hidden .env"});
+
+    // Another moved the branch: nothing is overwritten.
+    write(w.project.get(), "other", "o");
+    const auto elsewhere = must(scope.record(w.project.get(), "second")).version;
+    must(scope.move("agent", version, elsewhere));
+    const auto refused = work.commit("late");
+    expect(!refused.has_value() && refused.error().cause == xfs::Cause::moved);
+    expect(must(scope.head("agent")) == std::optional{elsewhere});
+    must(scope.move("agent", elsewhere, version));
+    must(work.commit("now"));
+
+    must(work.discard());
+    expect(!scope.working("agent").has_value());
+    const auto head = must(scope.head("agent"));
+    expect(head.has_value() && head->label == "now") << "the branch keeps its versions";
+    must(scope.drop("agent"));
+    expect(!must(scope.head("agent")).has_value() && must(scope.branches()).empty());
+}};
+
+E2E Xfs__NamesAreAnyBytesAndDirectoriesAnyDepth{"Xfs.NamesAreAnyBytesAndDirectoriesAnyDepth", tag{"derive"},
+                                                clause{"XFS-NAMES"}, [] {
+    World w;
+    // Deeper than one name openkal takes, so it is opened a piece at a time.
+    std::string deep = "d";
+    while (deep.size() < 5000) deep += "/" + std::string(90, 'n');
+    write(w.project.get(), deep + "/leaf", "deep\n");
+    write(w.project.get(), "space and 'quote'", "q");
+    write(w.project.get(), "名字/ü", "u");
+    write(w.project.get(), "line\nend", "n");
+    write(w.project.get(), "Case", "upper");
+    if (volume_has(w.project.get(), kal::fs::case_sensitive)) write(w.project.get(), "case", "lower");
+    // A name that is not UTF-8, where the volume takes one.
+    const bool raw = try_write(w.project.get(), "raw-\xff\xfe", "raw");
+    auto scope = must(w.store.scope("A Scope/with?odd*bytes"));
+    const auto version = must(scope.record(w.project.get(), std::string{"label\n\0x", 8})).version;
+    expect(eq(must(scope.version(version.id)).label.size(), std::size_t{8}));
+    auto work = must(scope.derive(version, "Branch/One"));
+    auto other = must(scope.derive(version, "branch/one"));
+    expect(must(scope.branches()) == Lines{"Branch/One", "branch/one"});
+    expect(eq(read(work.directory(), deep + "/leaf"), std::string{"deep\n"}));
+    expect(eq(read(work.directory(), "line\nend"), std::string{"n"}));
+    if (raw) expect(eq(read(work.directory(), "raw-\xff\xfe"), std::string{"raw"}));
+    expect(must(work.changes()).changes.empty());
+    write(work.directory(), deep + "/leaf", "changed\n");
+    expect(said(must(work.commit("x")).changes) == Lines{"changed " + deep + "/leaf"});
+    must(work.discard());
+}};
+
+// Random work in a branch against a plain map of what should be there.
+E2E Xfs__RandomWorkIsFoundAndKept{"Xfs.RandomWorkIsFoundAndKept", tag{"derive"}, clause{"XFS-CHANGES"}, [] {
+    for (const unsigned seed : {1u, 2u, 3u}) {
+        std::mt19937 random {seed};
+        const auto below = [&](unsigned n) { return random() % n; };
+        World w;
+        auto scope = w.scope();
+        const std::array<const char*, 4> names {"a", "b", "c.d", "e"};
+        const auto some_path = [&] {
+            std::string path = names[below(4)];
+            for (unsigned depth = below(3); depth > 0; --depth) path += std::string{"/"} + names[below(4)];
+            return path;
+        };
+        // One random thing done to a directory.
+        const auto act = [&](kal_dir at) {
+            const auto path = some_path();
+            for (auto end = path.find('/'); end != path.npos; end = path.find('/', end + 1))
+                if (const auto parent = path.substr(0, end); there(at, parent) && !is_directory(at, parent))
+                    remove(at, parent);
+            switch (below(4)) {
+                case 0: remove(at, path); break;
+                case 1: remove(at, path); make_dirs(at, path); break;
+                default:
+                    if (is_directory(at, path)) remove(at, path);
+                    write(at, path, std::format("{}", below(1000)));
+            }
+        };
+        for (int i = 0; i < 20; ++i) act(w.project.get());
+        auto version = must(scope.record(w.project.get(), "first")).version;
+        auto work = must(scope.derive(version, "agent"));
+        for (int round = 0; round < 12; ++round) {
+            const auto before = shape(work.directory());
+            for (unsigned i = 0, n = 1 + below(6); i < n; ++i) act(work.directory());
+            const auto after = shape(work.directory());
+            std::set<std::string> differ;
+            for (const auto& [path, what] : before)
+                if (!after.contains(path) || after.at(path) != what) differ.insert(path);
+            for (const auto& [path, what] : after)
+                if (!before.contains(path)) differ.insert(path);
+            // A file rewritten with the same bytes differs in its time alone, and is listed.
+            std::set<std::string> listed, content;
+            const auto changes = must(work.changes()).changes;
+            for (const auto& change : changes) {
+                listed.insert(change.path);
+                if (change.what != xfs::What::attributes) content.insert(change.path);
+            }
+            expect(fatal(content == differ)) << "seed " << seed << " round " << round << "\n" << said(before) << "--\n"
+                                             << said(after);
+            const auto committed = must(work.commit("round"));
+            // The version, laid out again, is the directory.
+            auto check = must(scope.derive(committed.version, "check"));
+            expect(fatal(shape(check.directory()) == after)) << "seed " << seed << " round " << round;
+            must(check.discard());
+            must(scope.drop("check"));
+            // And recording the directory gives the same tree.
+            expect(fatal(must(scope.record(work.directory(), "again")).version.tree == committed.version.tree))
+                << "seed " << seed << " round " << round;
+        }
+    }
+}};
