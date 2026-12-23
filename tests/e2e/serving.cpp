@@ -508,3 +508,28 @@ UTest Xfs__RequestsFromSeveralThreadsAreAllAnswered{"Xfs.RequestsFromSeveralThre
         expect(eq(names(inside.get()).size(), std::size_t{kRounds / 2}));
     }
 }};
+
+// A path longer than openkal takes in one name is walked in pieces.
+UTest Xfs__DirectoriesAnyDepthAreServed{"Xfs.DirectoriesAnyDepthAreServed", tag{"serve"}, clause{"XFS-SERVE"}, [] {
+    const auto shared = scratch("deep");
+    serve::Server server {shared.get()};
+    Guest guest {server};
+    guest.init();
+    const std::string part(60, 'd');
+    std::uint64_t at = kRoot;
+    std::string path;
+    for (int depth = 0; depth < 80; ++depth) {
+        const auto made = guest.mkdir(at, part);
+        expect(fatal(eq(made.error, 0))) << "at depth " << depth;
+        at = made.node;
+        path += part + "/";
+    }
+    const auto [file, handle] = guest.create(at, "leaf");
+    expect(fatal(eq(file.error, 0)));
+    guest.write(file.node, handle, 0, "deep");
+    guest.release(file.node, handle);
+    expect(read(shared.get(), path + "leaf") == std::string{"deep"});
+    expect(guest.content(file.node) == std::string{"deep"});
+    expect(eq(guest.rename(at, "leaf", kRoot, "up"), 0));
+    expect(guest.content(file.node) == std::string{"deep"});
+}};
