@@ -59,7 +59,9 @@ before anything names it: a pack or a larger object is flushed, then a name is w
 moves only from the value its writer states. What is added holds off collecting until it is named. An end at
 any step leaves every name at a whole version; what nothing names is removed by collecting.
 
-`cache/` and `index` are not flushed: they only save reading.
+`cache/` and `index` are not flushed: they only save reading. A file is taken for unchanged when its size,
+its time of modification, its identity and, where the volume tells it, the volume's own time of its last
+change are what they were; what was changed within the last moments is read again.
 
 ## What is not flushed
 
@@ -110,7 +112,8 @@ only saves reading; and the directory that is worked in, in one of two forms:
   out version that is only read. The directory given to who works is a handle, which has no name in the
   store and is made again from the two when the branch is opened. This form is used where the volume states
   that it keeps changes apart. Of files that share their contents in a laid out version, one at most shares
-  them with the store, so that writing one does not write another.
+  them with the store, so that writing one does not write another. An environment may refuse to rename a
+  directory of the version inside such a branch; who needs that asks for a copy.
 
 ```
 luban-xfs-work 1

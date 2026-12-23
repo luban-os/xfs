@@ -20,6 +20,9 @@ E2E Xfs__ARecordIsTheDirectory{"Xfs.ARecordIsTheDirectory", tag{"record"}, claus
     write(project.get(), "d/b", "bb");
     make_dirs(project.get(), "d/empty");
     set_time(project.get(), "a", 123'000'000'000);
+    // Only what was last changed a while ago is remembered by its times.
+    const Dir beside = scratch("beside");
+    await_change_time(project.get(), "a", beside.get());
     xfs::History history {xfs::memory_storage()};
     const auto first = must(xfs::snapshot(history, project.get(), xfs::everything(), {}));
     expect(paths(first.listing) == Lines{"a", "d", "d/b", "d/empty"});
@@ -34,6 +37,25 @@ E2E Xfs__ARecordIsTheDirectory{"Xfs.ARecordIsTheDirectory", tag{"record"}, claus
     expect(second.listing.at("a").content == xfs::ContentId::of("not read"));
     expect(xfs::decode_cache(xfs::encode_cache(first.cache)) == first.cache);
     expect(xfs::decode_cache("3 nonsense").empty());
+}};
+
+// Rewritten to the same length and given the time it had: only the volume's own time of a change tells.
+E2E Xfs__AFileGivenItsFormerTimeIsReadAgain{"Xfs.AFileGivenItsFormerTimeIsReadAgain", tag{"record"},
+                                            clause{"XFS-CHANGE-TIME"}, [] {
+    const Dir project = scratch("project"), store = scratch("store"), beside = scratch("beside");
+    write(project.get(), "a", "one");
+    if (changed(project.get(), "a") == 0) skip("this volume tells no time of a change");
+    set_time(project.get(), "a", 1'000'000'000'000'000'000);
+    auto opened = must(xfs::Store::open(store.get()));
+    auto scope = must(opened.scope("p"));
+    // Long enough after the last change for the record to remember the file by its times.
+    await_change_time(project.get(), "a", beside.get());
+    const auto first = must(scope.record(project.get(), "first")).version;
+    write(project.get(), "a", "two");
+    set_time(project.get(), "a", 1'000'000'000'000'000'000);
+    const auto second = must(scope.record(project.get(), "second")).version;
+    expect(second.tree != first.tree);
+    expect(eq(said(shape(must(scope.freeze(second)).get())), std::string{"a = f two\n"}));
 }};
 
 // The directory is changed between the copying and the second look: the version is of after.

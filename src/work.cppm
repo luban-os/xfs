@@ -20,7 +20,8 @@ struct Hidden {
 
 // How a working directory was made. Apart: the version laid out once is read and what is changed is kept
 // apart by the environment, so that nothing is copied for a branch. Copying works everywhere, and is what
-// is done where the environment cannot keep changes apart.
+// is done where the environment cannot keep changes apart. Apart, a directory of the version may not be
+// renamed everywhere.
 enum class Way : std::uint8_t { copy, apart };
 
 enum class Why : std::uint8_t {
@@ -260,7 +261,8 @@ Result<std::optional<Cached>> place_file(History& history, kal_dir into, const s
     }
     const auto info = file->info();
     if (!info) return std::unexpected(info.error());
-    return Cached{info->size, info->modified_ns, info->identity, entry.modified_ns, entry.executable, entry.content};
+    return Cached{info->size,        info->modified_ns, info->changed_ns, info->identity,
+                  entry.modified_ns, entry.executable,  entry.content};
 }
 
 bool not_held(const Error& error) { return error.cause == Cause::exists || error.cause == Cause::invalid; }
@@ -400,8 +402,8 @@ Result<void> carry_over(kal_dir from, kal_dir into, const View& view, Cache& ind
             }
             const auto written = target->info();
             if (!written) return std::unexpected(written.error());
-            index.insert_or_assign(path, Cached{written->size, written->modified_ns, written->identity,
-                                                info.modified_ns, info.executable, hash.finish()});
+            index.insert_or_assign(path, Cached{written->size, written->modified_ns, written->changed_ns,
+                                                written->identity, info.modified_ns, info.executable, hash.finish()});
         }
     }
     return {};
@@ -495,8 +497,8 @@ void WorkingDirectory::State::expect(const Listing& version, const View& view, C
     for (const auto& [path, entry] : version) {
         if (entry.kind != Kind::file || recent(entry.modified_ns, apart.made)) continue;
         if (view.of(path, false) == Standing::carried) continue;
-        known.try_emplace(path, Cached{entry.size, entry.modified_ns, {}, entry.modified_ns, entry.executable,
-                                       entry.content});
+        known.try_emplace(path, Cached{entry.size, entry.modified_ns, apart.made, {}, entry.modified_ns,
+                                       entry.executable, entry.content});
     }
 }
 
@@ -514,7 +516,9 @@ Result<void> WorkingDirectory::State::carried(const View& view, const std::vecto
         }
         const auto info = look(files.get(), path);
         if (!info) return std::unexpected(info.error());
-        if (info->size == was->second.size && info->modified_ns == was->second.modified_ns) continue;
+        if (info->size == was->second.size && info->modified_ns == was->second.modified_ns
+            && (info->changed_ns == 0 || was->second.changed_ns == 0 || info->changed_ns == was->second.changed_ns))
+            continue;
         if (info->node != Node::file) {
             refused.push_back({path, Why::carried});
             continue;
@@ -710,10 +714,16 @@ Result<bool> WorkingDirectory::State::derive_apart() {
     if (!kept) return std::unexpected(kept.error());
     if (volume_has(kept->get(), kal::fs::apart) && kal_fs_dir_apart != nullptr) {
         const View view {lists, !volume_has(area, kal::fs::case_sensitive)};
-        const auto made = now_ns();
         const auto laid = lay_frozen(*place.history, area, base.tree, shown(view));
         if (!laid && laid.error().cause != Cause::unsupported) return std::unexpected(laid.error());
         if (laid) {
+            // Made anew after the laying: what the volume says of its making is after all that was laid, on
+            // the clock that says when a file was changed.
+            if (auto removed = remove_all(area, at() + "/kept"); !removed) return std::unexpected(removed.error());
+            if (auto anew = make_directories(area, at() + "/kept"); !anew) return std::unexpected(anew.error());
+            const auto there = look(area, at() + "/kept");
+            if (!there) return std::unexpected(there.error());
+            const auto made = there->changed_ns != 0 ? there->changed_ns : now_ns();
             auto out = apart_over(area, *laid, at());
             if (out) {
                 files = std::move(*out);

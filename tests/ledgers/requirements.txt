@@ -33,6 +33,10 @@ XFS-WORK-SURVIVES
 # what changed in a working directory is listed completely at any time, and a commit records exactly it
 XFS-CHANGES
 
+# a file rewritten to its former length and given its former time of modification is told by the volume's
+# own time of a change, where the volume says one
+XFS-CHANGE-TIME
+
 # rules say what is not recorded, what is carried into a branch without entering the history, and what
 # alone is recorded; nothing carried reaches the store
 XFS-RECORD-RULES

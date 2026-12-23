@@ -29,13 +29,13 @@ Every failure is a `std::expected` that says what happened and where. The format
 
 - Not a file system on a disk: it sees no read or write, it compares before and after.
 - Not a judge: who may see what, and when to record, is decided by whoever uses it.
-- Not a replacement of git: git works in a branch as anywhere and notices nothing.
-- Not Linux's XFS. It installs no command that begins with `xfs_`.
+- Not a replacement of git (git works in a branch and notices nothing), and not Linux's XFS.
 
 ## What it does not hold
 
 Owners, permissions other than the right to execute, extended attributes, sockets, pipes and hard-link
-relations are not in a version. A rewrite that keeps a file's size and restores its time is not seen.
+relations are not in a version. Where a volume tells no time of its own of a change, a rewrite that keeps a
+file's size and restores its time is not seen.
 
 ## Build and test
 

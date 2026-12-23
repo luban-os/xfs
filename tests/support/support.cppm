@@ -83,6 +83,17 @@ Node node(kal_dir base, std::string_view path) {
             (info.present & kal::fs::field::executable) != 0 && info.executable != 0};
 }
 
+// The volume's own time of the last change of a node; 0 where it tells none.
+std::int64_t changed(kal_dir base, std::string_view path) {
+    const auto where = at(base, path);
+    if (!where) return 0;
+    auto info = kal::fs::info_for_caller();
+    if (kal_fs_info(where->dir.get(), where->name.data(), where->name.size(), kal::fs::no_resolve,
+                    kal::fs::field::changed, &info) != kal_ok)
+        return 0;
+    return (info.present & kal::fs::field::changed) != 0 ? static_cast<std::int64_t>(info.changed_ns) : 0;
+}
+
 bool there(kal_dir base, std::string_view path) { return node(base, path).kind != kal_node_absent; }
 bool is_directory(kal_dir base, std::string_view path) { return node(base, path).kind == kal_node_directory; }
 
@@ -183,6 +194,15 @@ void remove(kal_dir base, std::string_view path) {
     must_ok(kal_fs_remove(where->dir.get(), where->name.data(), where->name.size()), path);
 }
 
+// False where the volume gives a file no second name.
+bool try_second_name(kal_dir base, std::string_view path, std::string_view other) {
+    const auto from = at(base, path);
+    const auto to   = at(base, other, true);
+    return from && to
+        && kal_fs_hard_link(from->dir.get(), from->name.data(), from->name.size(), to->dir.get(), to->name.data(),
+                            to->name.size()) == kal_ok;
+}
+
 // A directory of the case's own, removed with the case: a new one each time.
 Dir scratch(std::string_view name) {
     static std::atomic<unsigned> next {0};
@@ -228,5 +248,19 @@ std::string said(const Shape& shape) {
 }
 
 using Lines = std::vector<std::string>;
+
+
+// Waits until the volume's clock has moved on from the last change of `path`: a write made from then on is
+// told from the one before by its time of a change. `beside` is a directory of the same volume. Nothing to
+// wait for where the volume tells no such time.
+void await_change_time(kal_dir base, std::string_view path, kal_dir beside) {
+    const auto last = changed(base, path);
+    if (last == 0) return;
+    for (unsigned turn = 0; turn < 1'000'000; ++turn) {
+        write(beside, "clock", ".");
+        if (changed(beside, "clock") > last + 20'000'000) return;
+    }
+    expect(fatal(false)) << "the volume's time of a change does not move";
+}
 
 }  // namespace support

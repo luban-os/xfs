@@ -1,6 +1,6 @@
 // luban.xfs.record: what a directory holds, taken while others may be writing into it: it is looked
 // through, what differs from the last time is copied, and it is looked through again, until two looks
-// agree. Contents are told by size, time and identity; only what differs in those is read.
+// agree. Contents are told by size, times and identity; only what differs in those is read.
 export module luban.xfs.record;
 
 import std;
@@ -24,6 +24,7 @@ Classify everything();
 struct Cached {
     std::uint64_t                size { 0 };
     std::int64_t                 modified_ns { 0 };    // as the volume said it
+    std::int64_t                 changed_ns { 0 };     // the volume's own time of a change; 0: not told
     std::array<std::uint64_t, 2> identity {};
     std::int64_t                 stated_ns { 0 };      // what a version says for this file while it is so
     bool                         executable { false };  // the same, where the volume keeps no such right
@@ -126,7 +127,8 @@ Result<Look> scan(kal_dir directory, const Classify& classify) {
 bool same(const Seen& a, const Seen& b) {
     if (a.info.node != b.info.node || a.aside != b.aside || a.target != b.target) return false;
     if (a.info.node != Node::file) return true;
-    return a.info.size == b.info.size && a.info.modified_ns == b.info.modified_ns && a.info.identity == b.info.identity
+    return a.info.size == b.info.size && a.info.modified_ns == b.info.modified_ns
+        && a.info.changed_ns == b.info.changed_ns && a.info.identity == b.info.identity
         && a.info.executable == b.info.executable;
 }
 
@@ -136,11 +138,16 @@ bool same(const Scanned& a, const Scanned& b) {
     });
 }
 
-// Giving or taking the right to execute changes neither the size nor the time.
+// A program sets a file's time of modification, and giving the right to execute changes neither that nor
+// the size: the volume's time of a change, where it is told, is what no program sets.
 bool unchanged(const Cached& was, const Info& is) {
-    // No identity in what was: it was not seen, only said.
-    const bool same_node = !is.identified || was.identity == is.identity || was.identity == decltype(was.identity){};
-    return was.size == is.size && was.modified_ns == is.modified_ns && same_node
+    // No identity in what was: it was not seen, only said, and its time of a change is the latest it may have.
+    const bool unseen = was.identity == decltype(was.identity){};
+    if (is.identified && !unseen && was.identity != is.identity) return false;
+    if (was.changed_ns != 0 && is.changed_ns != 0
+        && (unseen ? is.changed_ns >= was.changed_ns : is.changed_ns != was.changed_ns))
+        return false;
+    return was.size == is.size && was.modified_ns == is.modified_ns
         && (!is.records_run || was.executable == is.executable);
 }
 
@@ -175,7 +182,8 @@ Result<Copied> copy(History& history, kal_dir directory, const std::string& path
         if (!there) return std::unexpected(there.error());
         if (*there && **there == known->second.size) return Copied{known->second};
     }
-    const bool newly = recent(info.modified_ns, now_ns());
+    const auto now = now_ns();
+    const bool newly = recent(info.modified_ns, now) || (info.changed_ns != 0 && recent(info.changed_ns, now));
     const bool right = info.records_run ? info.executable : known != prior.end() && known->second.executable;
     Info stated = info;
     stated.executable = right;
@@ -185,7 +193,7 @@ Result<Copied> copy(History& history, kal_dir directory, const std::string& path
             return std::unexpected(stored.error());
         return Copied{{}, true};
     }
-    Copied out {{stored->size, info.modified_ns, info.identity, info.modified_ns, right, stored->id}};
+    Copied out {{stored->size, info.modified_ns, info.changed_ns, info.identity, info.modified_ns, right, stored->id}};
     out.moved  = stored->size != info.size;
     out.recent = newly;
     return out;
@@ -272,8 +280,8 @@ bool recent(std::int64_t modified_ns, std::int64_t now) {
 std::string encode_cache(const Cache& cache) {
     std::string out;
     for (const auto& [path, c] : cache)
-        out += std::format("{} {} {} {} {} {} {} {} {}\n", c.size, c.modified_ns, c.identity[0], c.identity[1],
-                           c.stated_ns, c.executable ? 1 : 0, c.content.text(), path.size(), path);
+        out += std::format("{} {} {} {} {} {} {} {} {} {}\n", c.size, c.modified_ns, c.changed_ns, c.identity[0],
+                           c.identity[1], c.stated_ns, c.executable ? 1 : 0, c.content.text(), path.size(), path);
     return out;
 }
 
@@ -294,8 +302,8 @@ Cache decode_cache(std::string_view bytes) {
         Cached c;
         int run = 0;
         std::size_t length = 0;
-        if (!number(c.size) || !number(c.modified_ns) || !number(c.identity[0]) || !number(c.identity[1])
-            || !number(c.stated_ns) || !number(run))
+        if (!number(c.size) || !number(c.modified_ns) || !number(c.changed_ns) || !number(c.identity[0])
+            || !number(c.identity[1]) || !number(c.stated_ns) || !number(run))
             break;
         const auto id = ContentId::parse(word());
         if (!id || !number(length) || bytes.size() <= length) break;

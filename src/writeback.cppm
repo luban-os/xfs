@@ -134,19 +134,28 @@ Result<void> stage(History& history, kal_dir to, const std::string& at, const En
 // meanwhile goes back.
 Result<void> set_aside(kal_dir to, const std::string& path, const std::string& aside, const Cache& read,
                        const Listing& now) {
+    // A rename is a change too: the volume's time of the last one is asked for before.
+    const auto before = look(to, path);
+    if (!before) return std::unexpected(before.error());
     if (auto moved = rename_name(to, path, to, aside); !moved) return moved;
     const auto info = look(to, aside);
     if (!info) return std::unexpected(info.error());
     const auto& entry = now.at(path);
     bool same = false;
+    const auto seen = read.find(path);
+    // Said to be changed also when only another name of the file went: then its bytes decide.
+    const bool untouched = seen != read.end()
+        && (before->changed_ns == 0 || seen->second.changed_ns == 0 || before->changed_ns == seen->second.changed_ns);
     if (entry.kind == Kind::link) {
         const auto target = read_link(to, aside);
         same = target && ContentId::of(*target) == entry.content;
-    } else if (const auto seen = read.find(path); seen != read.end()) {
+    } else if (info->records_run && info->executable != entry.executable) {
+        same = false;
+    } else if (untouched) {
         same = info->size == seen->second.size && info->modified_ns == seen->second.modified_ns
             && (!info->identified || info->identity == seen->second.identity);
     } else {
-        // Too new to have been remembered by its time: read it.
+        // Too new to have been remembered by its times, or changed since: read it.
         auto file = File::open(to, aside, kal::fs::open::read);
         if (!file) return std::unexpected(file.error());
         ContentHash hash;

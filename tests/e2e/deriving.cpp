@@ -362,6 +362,23 @@ E2E Xfs__ACarriedFileReplacesAllOfWhatWasRecorded{"Xfs.ACarriedFileReplacesAllOf
     expect(eq(read(work.directory(), ".env"), std::string{"short\n"}));
 }};
 
+E2E Xfs__AFormerTimeGivenBackInABranchHidesNothing{"Xfs.AFormerTimeGivenBackInABranchHidesNothing", tag{"derive"},
+                                                   clause{"XFS-CHANGE-TIME"}, [] {
+    for (const auto way : ways()) {
+        World w;
+        fill(w.project.get());
+        if (changed(w.project.get(), "src/a.cpp") == 0) skip("this volume tells no time of a change");
+        const auto beside = scratch("beside");
+        auto scope = w.scope();
+        const auto version = must(scope.record(w.project.get(), "first")).version;
+        auto work = must(scope.derive(version, "agent", {}, std::nullopt, way));
+        await_change_time(work.directory(), "src/a.cpp", beside.get());
+        write(work.directory(), "src/a.cpp", "int z;\n");
+        set_time(work.directory(), "src/a.cpp", 1'000'000'000'000'000'000);
+        expect(said(must(work.changes()).changes) == Lines{"changed src/a.cpp"});
+    }
+}};
+
 // Nothing is written for a branch until something is written in it.
 E2E Xfs__ABranchKeptApartIsNotACopy{"Xfs.ABranchKeptApartIsNotACopy", tag{"derive"}, clause{"XFS-DERIVE-APART"}, [] {
     if (!keeps_apart()) skip("changes are not kept apart here: every branch is a copy");

@@ -49,6 +49,7 @@ struct Info {
     Node                         node { Node::absent };
     std::uint64_t                size { 0 };
     std::int64_t                 modified_ns { 0 };
+    std::int64_t                 changed_ns { 0 };         // the volume's own time of a change; 0: not told
     std::array<std::uint64_t, 2> identity {};
     bool                         identified { false };     // the volume tells nodes apart
     bool                         executable { false };
@@ -143,6 +144,9 @@ Result<Place> place(kal_dir base, std::string_view path) {
     return at;
 }
 
+// What is asked of a node; the time of a change is not among all of it.
+constexpr auto kAsked = kal::fs::field::all | kal::fs::field::changed;
+
 Info info_of(const kal_node_info& from) {
     Info out;
     out.node = from.kind == kal_node_absent      ? Node::absent
@@ -152,6 +156,7 @@ Info info_of(const kal_node_info& from) {
                                                  : Node::other;
     if (from.present & kal::fs::field::size) out.size = from.size;
     if (from.present & kal::fs::field::modified) out.modified_ns = static_cast<std::int64_t>(from.modified_ns);
+    if (from.present & kal::fs::field::changed) out.changed_ns = static_cast<std::int64_t>(from.changed_ns);
     if (from.present & kal::fs::field::identity) out.identified = true, out.identity = {from.identity[0], from.identity[1]};
     if (from.present & kal::fs::field::executable) out.records_run = true, out.executable = from.executable != 0;
     return out;
@@ -266,7 +271,7 @@ Result<void> File::set_modified(std::int64_t ns) {
 
 Result<Info> File::info() const {
     auto raw = kal::fs::info_for_caller();
-    if (const int e = kal_fs_file_info(file_, kal::fs::field::all, &raw)) return fail_of(e, "looking at", path_);
+    if (const int e = kal_fs_file_info(file_, kAsked, &raw)) return fail_of(e, "looking at", path_);
     return info_of(raw);
 }
 
@@ -274,7 +279,7 @@ Result<Info> look(kal_dir base, std::string_view path) {
     auto at = place(base, path);
     if (!at) return std::unexpected(at.error());
     auto raw = kal::fs::info_for_caller();
-    const int e = kal_fs_info(at->dir, at->name.data(), at->name.size(), kal::fs::no_resolve, kal::fs::field::all, &raw);
+    const int e = kal_fs_info(at->dir, at->name.data(), at->name.size(), kal::fs::no_resolve, kAsked, &raw);
     if (e == kal_err_not_found || e == kal_err_not_directory) return Info{};
     if (e) return fail_of(e, "looking at", path);
     return info_of(raw);
@@ -389,7 +394,7 @@ Result<std::vector<std::pair<std::string, Info>>> list(kal_dir directory, std::s
     while (iter != 0) {
         kal_uintptr length = 0;
         auto raw = kal::fs::info_for_caller();
-        if (const int e = kal_fs_list_next_info(dir, &iter, name.data(), name.size(), &length, kal::fs::field::all, &raw)) {
+        if (const int e = kal_fs_list_next_info(dir, &iter, name.data(), name.size(), &length, kAsked, &raw)) {
             // A name that went while the directory was being read is not one of its names.
             if (e == kal_err_not_found) continue;
             return fail_of(e, "listing", path);

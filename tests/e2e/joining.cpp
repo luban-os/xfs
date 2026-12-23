@@ -175,6 +175,23 @@ E2E Xfs__AVersionIsWrittenBackOnlyOverWhatIsExpected{"Xfs.AVersionIsWrittenBackO
     expect(shape(at) == was) << said(shape(at));
 }};
 
+// Taking one name of a file away changes what the volume says of its other names: they are not taken for
+// changed by another.
+E2E Xfs__AWritingTakesAwayBothNamesOfAFile{"Xfs.AWritingTakesAwayBothNamesOfAFile", tag{"write-back"},
+                                           clause{"XFS-WRITE-BACK"}, [] {
+    World w;
+    const auto at = w.project.get();
+    const auto empty = w.record();
+    write(at, "one", "the same file");
+    if (!try_second_name(at, "one", "two")) skip("this volume gives a file no second name");
+    const auto beside = scratch("beside");
+    set_time(at, "one", 5'000'000'000);
+    await_change_time(at, "one", beside.get());
+    const auto both = w.record();
+    must(w.scope.write_back(empty, at, both));
+    expect(shape(at) == Shape{}) << said(shape(at));
+}};
+
 E2E Xfs__AWritingThatStoppedHalfWayIsFinished{"Xfs.AWritingThatStoppedHalfWayIsFinished", tag{"write-back"},
                                               clause{"XFS-WRITE-BACK"}, [] {
     World w;
