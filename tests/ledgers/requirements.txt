@@ -35,3 +35,24 @@ XFS-RECORD-RULES
 
 # a name is any bytes a volume takes, and a directory any depth
 XFS-NAMES
+
+# a history is kept in memory or in a directory, and the two behave the same
+XFS-STORE-TWO
+
+# contents, then trees, then the version, the branch last: an end at any step leaves every name on a
+# version that is there whole
+XFS-STORE-ORDER
+
+# a store of a later format is refused, saying what to upgrade, and a directory that is not one is left
+# as it is
+XFS-STORE-FORMAT
+
+# a store takes one writer at a time
+XFS-STORE-ONE-WRITER
+
+# a record holds the directory as it was at one moment, also while it is being changed, or says that it
+# is being changed
+XFS-RECORD
+
+# what a version does not hold as the directory does is reported
+XFS-RECORD-REPORTS

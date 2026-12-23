@@ -601,11 +601,13 @@ Result<WorkingDirectory> WorkingDirectory::derive(const Place& place, const Orig
     state->lists.unplaced = std::move(placed->unplaced);
     if (auto written = write_text(area, at + "/index", encode_cache(placed->index), true); !written)
         return std::unexpected(written.error());
-    if (auto saved = state->save(); !saved) return std::unexpected(saved.error());
+    // The branch before the word that all is ready: an end between the two is a derivation not finished,
+    // which the next one makes again.
     if (!*head) {
         if (auto moved = history.move(ref, std::nullopt, origin.version.id); !moved)
             return std::unexpected(moved.error());
     }
+    if (auto saved = state->save(); !saved) return std::unexpected(saved.error());
     WorkingDirectory out;
     out.state_ = std::move(state);
     return out;

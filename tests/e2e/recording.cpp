@@ -1,0 +1,172 @@
+// luban.xfs: a directory recorded, also while it is being changed; what is not recorded is said.
+import std;
+import luban.xfs;
+import luban.xfs.test.support;
+import mcpplibs.mtest;
+
+using namespace mcpplibs::mtest;
+using namespace support;
+namespace xfs = luban::xfs;
+
+namespace {
+
+Lines paths(const xfs::Listing& listing) { return listing | std::views::keys | std::ranges::to<Lines>(); }
+
+}  // namespace
+
+E2E Xfs__ARecordIsTheDirectory{"Xfs.ARecordIsTheDirectory", tag{"record"}, clause{"XFS-RECORD"}, [] {
+    const Dir project = scratch("project");
+    write(project.get(), "a", "a");
+    write(project.get(), "d/b", "bb");
+    make_dirs(project.get(), "d/empty");
+    set_time(project.get(), "a", 123'000'000'000);
+    xfs::History history {xfs::memory_storage()};
+    const auto first = must(xfs::snapshot(history, project.get(), xfs::everything(), {}));
+    expect(paths(first.listing) == Lines{"a", "d", "d/b", "d/empty"});
+    expect(first.listing.at("a") == xfs::file_entry(xfs::ContentId::of("a"), 1, 123'000'000'000, false));
+    expect(first.notes.empty());
+    // What did not change is not read again: the cache says what it is.
+    auto told = first.cache;
+    expect(fatal(told.contains("a")));
+    told["a"].content = xfs::ContentId::of("not read");
+    told["a"].size    = 1;
+    const auto second = must(xfs::snapshot(history, project.get(), xfs::everything(), told, {false, 1, {}}));
+    expect(second.listing.at("a").content == xfs::ContentId::of("not read"));
+    expect(xfs::decode_cache(xfs::encode_cache(first.cache)) == first.cache);
+    expect(xfs::decode_cache("3 nonsense").empty());
+}};
+
+// The directory is changed between the copying and the second look: the version is of after.
+E2E Xfs__WhatChangesWhileItIsReadIsReadAgain{"Xfs.WhatChangesWhileItIsReadIsReadAgain", tag{"record"},
+                                             clause{"XFS-RECORD"}, [] {
+    const Dir project = scratch("project");
+    for (int i = 0; i < 30; ++i) write(project.get(), std::format("f{:02}", i), "old");
+    write(project.get(), "goes", "soon");
+    xfs::History history {xfs::memory_storage()};
+    int times = 0;
+    const auto between = [&] {
+        if (++times > 1) return;
+        write(project.get(), "f07", "new!!");
+        write(project.get(), "comes", "late");
+        remove(project.get(), "goes");
+    };
+    const auto taken = must(xfs::snapshot(history, project.get(), xfs::everything(), {}, {true, 8, between}));
+    expect(ge(times, 2));
+    expect(!taken.listing.contains("goes") && taken.listing.contains("comes"));
+    expect(taken.listing.at("f07").content == xfs::ContentId::of("new!!"));
+    for (const auto& [path, entry] : taken.listing) static_cast<void>(must(history.content_bytes(entry.content)));
+
+    // It never holds still: it says so and makes nothing.
+    int n = 0;
+    const auto restless = xfs::snapshot(history, project.get(), xfs::everything(), {},
+                                        {true, 4, [&] { write(project.get(), "f01", std::string(++n, 'x')); }});
+    expect(!restless.has_value() && restless.error().cause == xfs::Cause::changing);
+    expect(eq(n, 4));
+}};
+
+// Written by another task all the while, with the same length and in quick succession.
+E2E Xfs__ARecordOfADirectoryInUseIsOfOneMoment{"Xfs.ARecordOfADirectoryInUseIsOfOneMoment", tag{"record"},
+                                               clause{"XFS-RECORD"}, [] {
+    const Dir project = scratch("project");
+    // The writer keeps two files equal: it writes one, then the other, then rests.
+    write(project.get(), "left", "000000");
+    write(project.get(), "right", "000000");
+    for (int i = 0; i < 200; ++i) write(project.get(), std::format("pad/{}", i), "p");
+    Dir store = scratch("store");
+    auto opened = must(xfs::Store::open(store.get()));
+    auto scope = must(opened.scope("p"));
+    std::atomic<bool> stop {false};
+    std::jthread writer {[&] {
+        for (int i = 1; !stop; ++i) {
+            const auto text = std::format("{:06}", i % 1'000'000);
+            static_cast<void>(try_write(project.get(), "left", text));
+            static_cast<void>(try_write(project.get(), "right", text));
+            std::this_thread::sleep_for(std::chrono::milliseconds{150});
+        }
+    }};
+    int whole = 0;
+    for (int i = 0; i < 15; ++i) {
+        const auto record = scope.record(project.get(), "r");
+        if (!record) {
+            expect(record.error().cause == xfs::Cause::changing) << record.error().what;
+            continue;
+        }
+        auto work = must(scope.derive(record->version, std::format("b{}", i)));
+        expect(eq(read(work.directory(), "left"), read(work.directory(), "right"))) << "record " << i;
+        must(work.discard());
+        ++whole;
+    }
+    stop = true;
+    expect(gt(whole, 0));
+}};
+
+E2E Xfs__WhatIsNotRecordedIsSaid{"Xfs.WhatIsNotRecordedIsSaid", tag{"record"}, clause{"XFS-RECORD-REPORTS"}, [] {
+    const Dir project = scratch("project"), store = scratch("store");
+    write(project.get(), "one", "shared");
+    if (!volume_has(project.get(), kal::fs::hard_links)) skip("this volume gives a file no second name");
+    must_ok(kal_fs_hard_link(project.get(), "one", 3, project.get(), "two", 3), "a second name");
+    auto opened = must(xfs::Store::open(store.get()));
+    auto scope = must(opened.scope("p"));
+    const auto record = must(scope.record(project.get(), "r"));
+    expect(fatal(record.notes.size() == 1));
+    expect(eq(record.notes[0].path, std::string{"two"}));
+    expect(record.notes[0].what.find("another name of one") != std::string::npos);
+}};
+
+E2E Xfs__RulesSayWhatIsRecorded{"Xfs.RulesSayWhatIsRecorded", tag{"record"}, clause{"XFS-RECORD-RULES"}, [] {
+    const Dir project = scratch("project"), store = scratch("store");
+    for (const auto* path : {"src/a.cpp", "src/a.log", "build/out", "sub/build/kept", "target/x", ".env", "docs/d"})
+        write(project.get(), path, path);
+    auto opened = must(xfs::Store::open(store.get()));
+    const auto recorded = [&](const std::string& name, const xfs::Rules& rules) {
+        auto scope = must(opened.scope(name, rules));
+        auto work = must(scope.derive(must(scope.record(project.get(), "r")).version, "b", {}, project.get()));
+        Lines out;
+        for (const auto& [path, what] : shape(work.directory()))
+            if (what != "d") out.push_back(path);
+        return out;
+    };
+    expect(recorded("skip", {{"*.log", "/build", "target"}, {}, {}, 0})
+           == Lines{".env", "docs/d", "src/a.cpp", "sub/build/kept"});
+    expect(recorded("only", {{}, {}, {"src", "docs/d"}, 0}) == Lines{"docs/d", "src/a.cpp", "src/a.log"});
+    // Carried: in the branch, not in the version.
+    auto scope = must(opened.scope("carry", {{}, {".env"}, {}, 0}));
+    const auto version = must(scope.record(project.get(), "r")).version;
+    auto work = must(scope.derive(version, "b", {}, project.get()));
+    expect(there(work.directory(), ".env"));
+    auto plain = must(opened.scope("carry"));
+    auto other = must(plain.derive(version, "plain"));
+    expect(!there(other.directory(), ".env"));
+}};
+
+E2E Xfs__ARecordGrowsOnlyWhenSomethingChanged{"Xfs.ARecordGrowsOnlyWhenSomethingChanged", tag{"record"},
+                                              clause{"XFS-RECORD"}, [] {
+    const Dir project = scratch("project"), store = scratch("store");
+    write(project.get(), "a", "a");
+    auto opened = must(xfs::Store::open(store.get()));
+    auto scope = must(opened.scope("p"));
+    expect(!must(scope.recorded()).has_value());
+    const auto first = must(scope.record(project.get(), "one")).version;
+    expect(must(scope.record(project.get(), "again")).version == first);
+    write(project.get(), "a", "b");
+    const auto second = must(scope.record(project.get(), "two")).version;
+    expect(second.parents == std::vector{first.id} && must(scope.recorded()) == std::optional{second});
+}};
+
+// Read a piece at a time: longer than any piece, and the same after every way through.
+E2E Xfs__ALargeFileGoesThroughInPieces{"Xfs.ALargeFileGoesThroughInPieces", tag{"record"}, clause{"XFS-RECORD"}, [] {
+    const Dir project = scratch("project"), store = scratch("store");
+    std::string large(20'000'000, ' ');
+    std::mt19937 random {7};
+    for (auto& c : large) c = static_cast<char>(random());
+    write(project.get(), "large", large);
+    auto opened = must(xfs::Store::open(store.get()));
+    auto scope = must(opened.scope("p"));
+    auto work = must(scope.derive(must(scope.record(project.get(), "r")).version, "b"));
+    expect(read(work.directory(), "large") == large);
+    large[19'999'999] ^= 1;
+    write(work.directory(), "large", large);
+    const auto committed = must(work.commit("x"));
+    expect(eq(committed.changes.size(), std::size_t{1}));
+    expect(committed.changes[0].after->content == xfs::ContentId::of(large));
+}};
