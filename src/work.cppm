@@ -429,8 +429,9 @@ Result<std::optional<Stored_>> read_state(kal_dir area, const std::string& at) {
     return std::nullopt;
 }
 
-Result<void> write_state(kal_dir area, const std::string& at, const Stored_& state) {
-    if (auto written = write_text(area, at + "/state.new", encode_state(state), true); !written) return written;
+// `durable` false only for the word that a directory is being made: one lost or cut short reads as none.
+Result<void> write_state(kal_dir area, const std::string& at, const Stored_& state, bool durable = true) {
+    if (auto written = write_text(area, at + "/state.new", encode_state(state), durable); !written) return written;
     return rename_name(area, at + "/state.new", area, at + "/state");
 }
 
@@ -644,11 +645,19 @@ namespace {
 
 using Wanted = std::function<bool(const std::string&, Kind)>;
 
-// The name beneath `area` of a tree laid out under frozen/: all of it, or what `wanted` takes. Whole or
-// not there; one laid out before the store was opened is made whole first. Fails as unsupported where the
-// volume cannot hold all of it.
-Result<std::string> lay_frozen(History& history, kal_dir area, const ContentId& tree, const Wanted& wanted) {
+// The name beneath `area` of a tree laid out under frozen/: all of it, or what `wanted` takes, which `what`
+// tells from anything else that may be wanted of a tree. Whole or not there; one laid out before the store
+// was opened is made whole first. Fails as unsupported where the volume cannot hold all of it.
+Result<std::string> lay_frozen(History& history, kal_dir area, const ContentId& tree, const Wanted& wanted,
+                               const std::string& what = {}) {
     const std::lock_guard one {history.laying_out()};
+    const auto asked = tree.text() + what;
+    if (const auto known = history.laid_as().find(asked);
+        known != history.laid_as().end() && history.laid().contains(known->second)) {
+        const auto there = look(area, known->second);
+        if (!there) return std::unexpected(there.error());
+        if (there->node == Node::directory) return known->second;    // else it was removed, and is laid again
+    }
     auto listing = history.listing(tree);
     if (!listing) return std::unexpected(listing.error());
     std::string left;
@@ -662,7 +671,10 @@ Result<std::string> lay_frozen(History& history, kal_dir area, const ContentId& 
     const auto info = look(area, at);
     if (!info) return std::unexpected(info.error());
     if (info->node == Node::directory) {
-        if (history.laid().contains(at)) return at;
+        if (history.laid().contains(at)) {
+            history.laid_as()[asked] = at;
+            return at;
+        }
         const auto held = open_directory(area, at);
         if (!held) return std::unexpected(held.error());
         if (auto whole = make_whole(history, *listing, held->get()); !whole) return std::unexpected(whole.error());
@@ -684,6 +696,7 @@ Result<std::string> lay_frozen(History& history, kal_dir area, const ContentId& 
         if (auto named = rename_name(area, making, area, at); !named) return std::unexpected(named.error());
     }
     history.laid().insert(at);
+    history.laid_as()[asked] = at;
     return at;
 }
 
@@ -693,6 +706,17 @@ Wanted shown(const View& view) {
         const auto standing = view.of(path, kind == Kind::directory);
         return standing == Standing::plain || standing == Standing::read_only || standing == Standing::carried;
     };
+}
+
+// What `shown` takes is decided by these.
+std::string asked_of(Lists lists, bool fold) {
+    std::string out = fold ? "f" : "s";
+    for (const auto& [letter, list] : lists.all()) {
+        out += '\0';
+        out += letter;
+        for (const auto& item : *list) out += '\0' + item;
+    }
+    return out;
 }
 
 // The handle that reads the laid out tree `laid` and keeps changes in `at`/kept.
@@ -727,8 +751,9 @@ Result<bool> WorkingDirectory::State::derive_apart() {
     const auto kept = make_directories(area, at() + "/kept");
     if (!kept) return std::unexpected(kept.error());
     if (volume_has(kept->get(), kal::fs::apart) && kal_fs_dir_apart != nullptr) {
-        const View view {lists, !volume_has(area, kal::fs::case_sensitive)};
-        const auto laid = lay_frozen(*place.history, area, base.tree, shown(view));
+        const bool fold = !volume_has(area, kal::fs::case_sensitive);
+        const View view {lists, fold};
+        const auto laid = lay_frozen(*place.history, area, base.tree, shown(view), asked_of(lists, fold));
         if (!laid && laid.error().cause != Cause::unsupported) return std::unexpected(laid.error());
         if (laid) {
             auto out = apart_over(area, *laid, at());
@@ -792,7 +817,7 @@ Result<WorkingDirectory> WorkingDirectory::derive(const Place& place, const Orig
     // What a derivation that did not finish left.
     for (const auto* left : {"/files", "/kept", "/made", "/index", "/state", "/state.new"})
         if (auto cleared = remove_all(area, at + left); !cleared) return std::unexpected(cleared.error());
-    if (auto written = write_state(area, at, {state->base.id, {}, false, state->lists}); !written)
+    if (auto written = write_state(area, at, {state->base.id, {}, false, state->lists}, false); !written)
         return std::unexpected(written.error());
 
     Cache index;
@@ -870,8 +895,9 @@ Result<WorkingDirectory> WorkingDirectory::open(const Place& place, const std::s
         if (info->node != Node::directory || !tree)
             return fail(Cause::damaged, "the laid out version the branch reads is gone: " + state->apart.laid);
         {
-            const View view {state->lists, !volume_has(area, kal::fs::case_sensitive)};
-            const auto laid = lay_frozen(*place.history, area, *tree, shown(view));
+            const bool fold = !volume_has(area, kal::fs::case_sensitive);
+            const View view {state->lists, fold};
+            const auto laid = lay_frozen(*place.history, area, *tree, shown(view), asked_of(state->lists, fold));
             if (!laid) return std::unexpected(laid.error());
         }
         auto files = apart_over(area, state->apart.laid, at);

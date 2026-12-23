@@ -65,6 +65,9 @@ public:
     std::mutex&        laying_out() { return laying_out_; }    // one laid out version is made at a time
     // The laid out versions known to be whole since the store was opened; under laying_out().
     std::set<std::string>& laid() { return laid_; }
+    // For a tree and what of it was asked for, the name it was laid out under: so that nothing of it has to
+    // be read to find it again. Under laying_out().
+    std::map<std::string, std::string>& laid_as() { return laid_as_; }
 
 private:
     std::shared_ptr<Storage>                         storage_;
@@ -74,6 +77,7 @@ private:
     std::shared_mutex                                adding_;
     std::mutex                                       laying_out_;
     std::set<std::string>                            laid_;
+    std::map<std::string, std::string>               laid_as_;
 };
 
 }  // namespace luban::xfs
