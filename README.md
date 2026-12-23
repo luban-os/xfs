@@ -6,7 +6,7 @@ A part of [Luban OS](https://github.com/luban-os/luban), where every agent works
 your directory stays as it is until you take the changes. C++23 module libraries over
 [openkal](https://github.com/openkal-org/openkal): one image runs on Linux, macOS and Windows.
 
-> **Status: in development.** A branch is a copy. The interface may change.
+> **Status: in development.** A branch is no copy where the environment keeps changes apart. Interfaces may change.
 
 ```cpp
 auto store = luban::xfs::Store::open(store_directory);          // import luban.xfs;

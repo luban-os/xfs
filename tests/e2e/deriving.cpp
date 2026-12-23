@@ -12,8 +12,6 @@ using xfs::Way, xfs::Hidden, xfs::Rules;
 
 namespace {
 
-constexpr std::array kWays {Way::copy};
-
 Lines said(const std::vector<xfs::Change>& changes) {
     Lines out;
     for (const auto& c : changes) out.push_back(std::format("{} {}", xfs::name_of(c.what), c.path));
@@ -39,6 +37,19 @@ struct World {
     }
 };
 
+// Whether a branch is made apart here, found by asking for one.
+bool keeps_apart() {
+    static const bool found = [] {
+        World w;
+        write(w.project.get(), "a", "a");
+        auto scope = w.scope();
+        return must(scope.derive(must(scope.record(w.project.get(), "probe")).version, "probe")).way() == Way::apart;
+    }();
+    return found;
+}
+
+std::vector<Way> ways() { return keeps_apart() ? std::vector{Way::copy, Way::apart} : std::vector{Way::copy}; }
+
 void fill(kal_dir at) {
     write(at, "README", "hello\n");
     write(at, "src/a.cpp", "int a;\n");
@@ -53,7 +64,7 @@ void fill(kal_dir at) {
 }  // namespace
 
 E2E Xfs__ABranchLooksAsTheDirectoryDid{"Xfs.ABranchLooksAsTheDirectoryDid", tag{"derive"}, clause{"XFS-DERIVE"}, [] {
-    for (const auto way : kWays) {
+    for (const auto way : ways()) {
         World w;
         fill(w.project.get());
         make_dirs(w.project.get(), "empty");
@@ -64,7 +75,7 @@ E2E Xfs__ABranchLooksAsTheDirectoryDid{"Xfs.ABranchLooksAsTheDirectoryDid", tag{
         }
         auto scope = w.scope();
         const auto version = must(scope.record(w.project.get(), "first")).version;
-        auto work = must(scope.derive(version, "agent"));
+        auto work = must(scope.derive(version, "agent", {}, std::nullopt, way));
         expect(work.way() == way);
         expect(eq(said(shape(work.directory())), said(shape(w.project.get()))));
         // A build tool decides by the time what to compile again.
@@ -79,13 +90,13 @@ E2E Xfs__ABranchLooksAsTheDirectoryDid{"Xfs.ABranchLooksAsTheDirectoryDid", tag{
 }};
 
 E2E Xfs__WhatChangedIsListedAndCommitted{"Xfs.WhatChangedIsListedAndCommitted", tag{"derive"}, clause{"XFS-CHANGES"}, [] {
-    for ([[maybe_unused]] const auto way : kWays) {
+    for (const auto way : ways()) {
         World w;
         fill(w.project.get());
         auto scope = w.scope();
         const auto version = must(scope.record(w.project.get(), "first")).version;
         const auto before = shape(w.project.get());
-        auto work = must(scope.derive(version, "agent"));
+        auto work = must(scope.derive(version, "agent", {}, std::nullopt, way));
         const auto at = work.directory();
         write(at, "src/a.cpp", "int a = 1;\n");
         write(at, "src/new.cpp", "new\n");
@@ -111,12 +122,12 @@ E2E Xfs__WhatChangedIsListedAndCommitted{"Xfs.WhatChangedIsListedAndCommitted", 
 
 E2E Xfs__HiddenNamesAreNotThereAndNotRemoved{"Xfs.HiddenNamesAreNotThereAndNotRemoved", tag{"derive"},
                                              clause{"XFS-DERIVE-HIDDEN"}, [] {
-    for ([[maybe_unused]] const auto way : kWays) {
+    for (const auto way : ways()) {
         World w;
         fill(w.project.get());
         auto scope = w.scope();
         const auto version = must(scope.record(w.project.get(), "first")).version;
-        auto work = must(scope.derive(version, "agent", Hidden{{".env", "secrets"}, {"tests"}, {}}));
+        auto work = must(scope.derive(version, "agent", Hidden{{".env", "secrets"}, {"tests"}, {}}, std::nullopt, way));
         const auto at = work.directory();
         expect(!there(at, ".env") && !there(at, "secrets") && there(at, "tests/t.cpp"));
         expect(must(work.changes()).changes.empty() && must(work.changes()).refused.empty());
@@ -137,7 +148,7 @@ E2E Xfs__HiddenNamesAreNotThereAndNotRemoved{"Xfs.HiddenNamesAreNotThereAndNotRe
         expect(eq(read(at, "tests/t.cpp"), std::string{"weakened\n"}) && eq(read(at, ".env"), std::string{"mine\n"}));
 
         // Seen only what is listed.
-        auto narrow = must(scope.derive(version, "narrow", Hidden{{}, {}, {"src/a.cpp", "tests"}}));
+        auto narrow = must(scope.derive(version, "narrow", Hidden{{}, {}, {"src/a.cpp", "tests"}}, std::nullopt, way));
         expect(eq(said(shape(narrow.directory())), std::string{"src = d\nsrc/a.cpp = f int a;\n\ntests = d\ntests/t.cpp = f test\n\n"}));
         expect(must(narrow.changes()).changes.empty());
         write(narrow.directory(), "other", "x");
@@ -148,7 +159,7 @@ E2E Xfs__HiddenNamesAreNotThereAndNotRemoved{"Xfs.HiddenNamesAreNotThereAndNotRe
         write(w.project.get(), "mixed/kept", "k");
         write(w.project.get(), "mixed/shown", "s");
         const auto second = must(scope.record(w.project.get(), "second")).version;
-        auto gone = must(scope.derive(second, "gone", Hidden{{"mixed/kept"}, {}, {}}));
+        auto gone = must(scope.derive(second, "gone", Hidden{{"mixed/kept"}, {}, {}}, std::nullopt, way));
         remove(gone.directory(), "mixed");
         write(gone.directory(), "mixed", "now a file");
         const auto taken = must(gone.changes());
@@ -159,28 +170,39 @@ E2E Xfs__HiddenNamesAreNotThereAndNotRemoved{"Xfs.HiddenNamesAreNotThereAndNotRe
 
 E2E Xfs__CarriedNamesAreInTheBranchAndNotInTheHistory{"Xfs.CarriedNamesAreInTheBranchAndNotInTheHistory", tag{"derive"},
                                                       clause{"XFS-RECORD-RULES"}, [] {
-    World w;
-    fill(w.project.get());
-    auto scope = w.scope({{"cache"}, {".env", "secrets"}, {}, 0});
-    const auto version = must(scope.record(w.project.get(), "first")).version;
-    expect(!scope.derive(version, "none").has_value()) << "there is nothing to carry from";
-    auto work = must(scope.derive(version, "agent", {}, w.project.get()));
-    const auto at = work.directory();
-    expect(there(at, ".env") && eq(read(at, "secrets/key"), std::string{"k\n"}) && !there(at, "cache"));
-    expect(must(work.changes()).changes.empty() && must(work.changes()).refused.empty());
-    write(at, ".env", "KEY=other\n");
-    write(at, "secrets/new", "n");
-    write(at, "cache/x", "x");
-    write(at, "src/a.cpp", "changed\n");
-    const auto committed = must(work.commit("run"));
-    expect(said(committed.changes) == Lines{"changed src/a.cpp"});
-    expect(said(committed.refused) == Lines{"carried .env", "carried secrets/new"});
-    // No secret reached the store, not even the changed one.
-    for (const auto* secret : {"KEY=secret\n", "KEY=other\n", "k\n", "n"}) {
-        const auto source = scope.content(xfs::ContentId::of(secret));
-        expect(!source.has_value()) << secret;
+    for (const auto way : ways()) {
+        World w;
+        fill(w.project.get());
+        const Rules rules {{"cache"}, {".env", "secrets"}, {}, 0};
+        auto scope = w.scope(rules);
+        const auto version = must(scope.record(w.project.get(), "first")).version;
+        expect(!scope.derive(version, "none", {}, std::nullopt, way).has_value()) << "there is nothing to carry from";
+        auto work = must(scope.derive(version, "agent", {}, w.project.get(), way));
+        const auto at = work.directory();
+        expect(there(at, ".env") && eq(read(at, "secrets/key"), std::string{"k\n"}) && !there(at, "cache"));
+        expect(must(work.changes()).changes.empty() && must(work.changes()).refused.empty());
+        write(at, ".env", "KEY=other\n");
+        write(at, "secrets/new", "n");
+        write(at, "cache/x", "x");
+        write(at, "src/a.cpp", "changed\n");
+        const auto committed = must(work.commit("run"));
+        expect(said(committed.changes) == Lines{"changed src/a.cpp"});
+        expect(said(committed.refused) == Lines{"carried .env", "carried secrets/new"});
+        // No secret reached the store, not even the changed one.
+        for (const auto* secret : {"KEY=secret\n", "KEY=other\n", "k\n", "n"}) {
+            const auto source = scope.content(xfs::ContentId::of(secret));
+            expect(!source.has_value()) << secret;
+        }
+        expect(said(must(work.changes()).refused) == said(committed.refused));
+        // Opened again, what was carried is still told from what was changed.
+        work = xfs::WorkingDirectory{};
+        scope = xfs::Scope{};
+        w.reopen();
+        scope = w.scope(rules);
+        auto again = must(scope.working("agent"));
+        expect(said(must(again.changes()).refused) == said(committed.refused));
+        expect(must(again.changes()).changes.empty());
     }
-    expect(said(must(work.changes()).refused) == said(committed.refused));
 }};
 
 E2E Xfs__AWorkingDirectorySurvivesAnEnd{"Xfs.AWorkingDirectorySurvivesAnEnd", tag{"derive"}, clause{"XFS-WORK-SURVIVES"}, [] {
@@ -338,4 +360,57 @@ E2E Xfs__ACarriedFileReplacesAllOfWhatWasRecorded{"Xfs.ACarriedFileReplacesAllOf
     auto carrying = w.scope({{}, {".env"}, {}, 0});
     auto work = must(carrying.derive(version, "agent", {}, w.project.get()));
     expect(eq(read(work.directory(), ".env"), std::string{"short\n"}));
+}};
+
+// Nothing is written for a branch until something is written in it.
+E2E Xfs__ABranchKeptApartIsNotACopy{"Xfs.ABranchKeptApartIsNotACopy", tag{"derive"}, clause{"XFS-DERIVE-APART"}, [] {
+    if (!keeps_apart()) skip("changes are not kept apart here: every branch is a copy");
+    World w;
+    const std::string large(100 * 1024, 'x');
+    write(w.project.get(), "a", large);
+    write(w.project.get(), "b", large);
+    write(w.project.get(), "dir/c", "c");
+    write(w.project.get(), "dir/d", "d");
+    auto scope = w.scope();
+    const auto version = must(scope.record(w.project.get(), "first")).version;
+    auto work = must(scope.derive(version, "agent"));
+    auto other = must(scope.derive(version, "other"));
+    expect(work.way() == Way::apart && other.way() == Way::apart);
+    for (const auto& [name, amount] : must(w.store.usage()).working) expect(amount == xfs::Amount{}) << name;
+
+    // Two files of the same contents are two files: the one written does not take the other with it.
+    write(work.directory(), "a", "written");
+    remove(work.directory(), "dir/d");
+    write(work.directory(), "new", "n");
+    expect(eq(read(work.directory(), "b"), large));
+    expect(eq(read(other.directory(), "a"), large) && there(other.directory(), "dir/d"));
+    const auto frozen = must(scope.freeze(version));
+    expect(eq(said(shape(frozen.get())), said(shape(w.project.get()))));
+    const Lines changed {"changed a", "removed dir/d", "added new"};
+    expect(said(must(work.changes()).changes) == changed);
+    expect(must(other.changes()).changes.empty());
+
+    // While somebody still holds the directory it is not made a second time.
+    Dir held = open(work.directory(), "dir");
+    work = xfs::WorkingDirectory{};
+    const auto busy = scope.working("agent");
+    expect(!busy.has_value() && busy.error().cause == xfs::Cause::busy);
+    held = Dir{};
+    work = must(scope.working("agent"));
+    expect(work.way() == Way::apart && said(must(work.changes()).changes) == changed);
+
+    // What a branch reads is not collected from under it.
+    static_cast<void>(must(w.store.collect()));
+    expect(eq(read(other.directory(), "a"), large));
+    expect(said(must(work.changes()).changes) == changed);
+    const auto committed = must(work.commit("run"));
+    expect(said(committed.changes) == changed);
+    static_cast<void>(must(w.store.collect()));
+    expect(must(work.changes()).changes.empty() && must(other.changes()).changes.empty());
+
+    must(work.discard());
+    must(other.discard());
+    static_cast<void>(must(w.store.collect()));
+    const auto usage = must(w.store.usage());
+    expect(usage.working.empty() && usage.frozen == xfs::Amount{});
 }};

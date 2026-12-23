@@ -17,7 +17,7 @@
 | `cache/<scope>` | what files looked like when last read. It only saves reading, and may be removed |
 | `rules/<scope>` | how many of the last versions of a chain are kept; absent: all |
 | `work/<scope>/<branch>/` | a working directory and its state |
-| `frozen/<tree>/` | a version laid out to be read. It may be removed and is made again |
+| `frozen/<tree>/`, `frozen/<tree>-<part>/` | a version laid out to be read, all of it or what a branch is shown |
 | `tmp/` | what is being written. It is emptied when the store is opened |
 
 A store is made in an empty directory; a directory that holds something else is refused. A store of format 1,
@@ -102,17 +102,29 @@ label <length> <label>
 
 ## A working directory
 
-`work/<scope>/<branch>/` holds `files/`, which is the directory given to who works in it; `lock`; `index`,
-what each file looked like when it was placed, which only saves reading; and `state`:
+`work/<scope>/<branch>/` holds `lock`; `state`; `index`, what each file looked like when it was placed, which
+only saves reading; and the directory that is worked in, in one of two forms:
+
+- a copy: `files/`, which is the directory given to who works in it;
+- kept apart: `kept/`, what the environment keeps of the changes (openkal's `kal_fs_dir_apart`), over a laid
+  out version that is only read. The directory given to who works is a handle, which has no name in the
+  store and is made again from the two when the branch is opened. This form is used where the volume states
+  that it keeps changes apart. Of files that share their contents in a laid out version, one at most shares
+  them with the store, so that writing one does not write another.
 
 ```
 luban-xfs-work 1
 ready <0|1>                  0 while it is being made or removed
 base <version>               what it is compared with
 pending <version|->          what a commit was about to move the branch to
+apart <time> <laid>          only of a branch kept apart: when it was made, and `frozen/<...>` it reads
 <list> <length> <item>       one line for each item
 ```
 
 `<list>` says which list an item is of: `s` names not recorded, `c` carried and not recorded, `o` the only
 names recorded, `u` hidden, `r` read-only, `O` the only names shown, `x` names of the version that this volume
 could not hold.
+
+The name of a laid out version is its tree, followed where not all of it is shown by `-` and 16 hex digits
+of the SHA-256 of the names left out. Collecting removes those that no branch reads, and they are made again
+when asked for.

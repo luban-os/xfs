@@ -246,7 +246,8 @@ E2E Xfs__CollectingLeavesWhatIsNeededAndSaysWhatIsUsed{"Xfs.CollectingLeavesWhat
     expect(must(w.store.collect()).versions == xfs::Amount{});
 
     must(w.scope.keep("release", first));
-    auto work = must(w.scope.derive(third, "agent"));
+    // A copy: a branch kept apart reads a laid out tree, which stays with it.
+    auto work = must(w.scope.derive(third, "agent", {}, std::nullopt, xfs::Way::copy));
     static_cast<void>(must(w.scope.freeze(second)));
     expect(gt(must(w.store.usage()).frozen.count, std::uint64_t{0}));
     expect(must(w.store.usage()).working.at(0).first == "p/agent");

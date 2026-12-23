@@ -19,6 +19,10 @@ XFS-COMPARE
 # a branch of a recorded directory looks as the directory did, times included, however it was made
 XFS-DERIVE
 
+# where the environment keeps changes apart, a branch is made without a copy: what is written through it
+# changes neither the version nor another branch, and it is opened again as it was left
+XFS-DERIVE-APART
+
 # what is not shown to a branch is not listed as removed, and what is made under such a name, or changed
 # where only reading is meant, is said
 XFS-DERIVE-HIDDEN

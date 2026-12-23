@@ -45,7 +45,7 @@ public:
     // A branch at a version, and its writable directory. `carry_from`: the directory the carried
     // names of the rules are copied from.
     Result<WorkingDirectory> derive(const Version& version, std::string_view branch, const Hidden& hidden = {},
-                                    std::optional<kal_dir> carry_from = std::nullopt);
+                                    std::optional<kal_dir> carry_from = std::nullopt, Way way = Way::apart);
     Result<WorkingDirectory> working(std::string_view branch);
     Result<std::vector<Change>> compare(const Version& before, const Version& after);
     Result<Merged> merge(const Version& base, const Version& ours, const Version& theirs, std::string label);
@@ -174,6 +174,11 @@ Result<Marks> marks_of(const Place& place) {
                 return std::unexpected(marked.error());
         }
     }
+    // What a laid out tree that is being read was made from can be laid again.
+    const auto laid = working_laid(place);
+    if (!laid) return std::unexpected(laid.error());
+    for (const auto& one : *laid)
+        if (auto marked = mark_tree(history, one.tree, marks); !marked) return std::unexpected(marked.error());
     const auto bases = working_bases(place);
     if (!bases) return std::unexpected(bases.error());
     for (const auto& base : *bases)
@@ -194,6 +199,28 @@ Result<Amount> sweep(Storage& storage, Shelf shelf, const std::set<ContentId>& k
         gone.bytes += size->value_or(0);
     }
     return gone;
+}
+
+// Laid out trees are made again when asked for, and their second names hold contents. Those a branch
+// reads stay as they are.
+Result<void> clear_laid(const Place& place) {
+    const kal_dir area = place.area->get();
+    const auto there = look(area, "frozen");
+    if (!there) return std::unexpected(there.error());
+    if (there->node != Node::directory) return {};
+    const auto laid = working_laid(place);
+    if (!laid) return std::unexpected(laid.error());
+    const auto read = *laid | std::views::transform(&Laid::name) | std::ranges::to<std::set<std::string>>();
+    const std::lock_guard one {place.history->laying_out()};
+    const auto names = list(area, "frozen");
+    if (!names) return std::unexpected(names.error());
+    for (const auto& [name, _] : *names) {
+        const auto at = "frozen/" + name;
+        if (read.contains(at)) continue;
+        if (auto removed = remove_all(area, at); !removed) return removed;
+        place.history->laid().erase(at);
+    }
+    return {};
 }
 
 Result<Amount> held(Storage& storage, Shelf shelf) {
@@ -282,11 +309,11 @@ Result<Recorded> Scope::record(kal_dir from, std::string label) {
 }
 
 Result<WorkingDirectory> Scope::derive(const Version& version, std::string_view branch, const Hidden& hidden,
-                                       std::optional<kal_dir> carry_from) {
+                                       std::optional<kal_dir> carry_from, Way way) {
     const auto name = encoded(branch);
     if (!name) return std::unexpected(name.error());
     const std::shared_lock adding {place_.history->adding()};
-    return WorkingDirectory::derive(place_, {name_, *name, version, rules_, hidden, carry_from});
+    return WorkingDirectory::derive(place_, {name_, *name, version, rules_, hidden, carry_from, way});
 }
 
 Result<WorkingDirectory> Scope::working(std::string_view branch) {
@@ -442,15 +469,7 @@ Result<Collected> Store::collect() {
         if (!there) return std::unexpected(there.error());
         if (!*there) return fail(Cause::damaged, "the store lacks " + id.text() + ": nothing was removed");
     }
-    const kal_dir area = place_.area->get();
-    const auto frozen = look(area, "frozen");
-    if (!frozen) return std::unexpected(frozen.error());
-    if (frozen->node == Node::directory) {
-        // Laid out versions are made again when asked for, and their second names hold the contents.
-        if (auto cleared = remove_all(area, "frozen"); !cleared) return std::unexpected(cleared.error());
-        const std::lock_guard one {place_.history->laying_out()};
-        place_.history->laid().clear();
-    }
+    if (auto cleared = clear_laid(place_); !cleared) return std::unexpected(cleared.error());
     Storage& storage = place_.history->storage();
     Collected out;
     // What names goes before what is named.
@@ -486,8 +505,13 @@ Result<Usage> Store::usage() {
     const auto working = working_directories(area);
     if (!working) return std::unexpected(working.error());
     for (const auto& [scope, branch] : *working) {
-        const auto amount = files_beneath(area, "work/" + scope + "/" + branch + "/files");
+        // Of a copy the files, of a branch kept apart what was written.
+        const auto at = "work/" + scope + "/" + branch;
+        auto amount = files_beneath(area, at + "/files");
+        const auto apart = files_beneath(area, at + "/kept/changes");
         if (!amount) return std::unexpected(amount.error());
+        if (!apart) return std::unexpected(apart.error());
+        amount->count += apart->count, amount->bytes += apart->bytes;
         out.working.emplace_back(decode_name(scope) + "/" + decode_name(branch), *amount);
     }
     return out;

@@ -138,7 +138,9 @@ bool same(const Scanned& a, const Scanned& b) {
 
 // Giving or taking the right to execute changes neither the size nor the time.
 bool unchanged(const Cached& was, const Info& is) {
-    return was.size == is.size && was.modified_ns == is.modified_ns && (!is.identified || was.identity == is.identity)
+    // No identity in what was: it was not seen, only said.
+    const bool same_node = !is.identified || was.identity == is.identity || was.identity == decltype(was.identity){};
+    return was.size == is.size && was.modified_ns == is.modified_ns && same_node
         && (!is.records_run || was.executable == is.executable);
 }
 
