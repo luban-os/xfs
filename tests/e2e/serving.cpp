@@ -278,7 +278,7 @@ UTest Xfs__ADirectoryIsReadAndWrittenThroughRequests{"Xfs.ADirectoryIsReadAndWri
     expect(eq(guest.getattr(file.node).error, kNoEntry));
     expect(!there(shared.get(), "moved"));
 
-    if (volume_has(shared.get(), kal::fs::make_links)) {
+    if (can_link(shared.get())) {
         const auto link = entry_of(guest.ask(kSymlink, kRoot, named("to") + named("out/kept/note")));
         expect(eq(link.error, 0) && eq(link.mode & 0170000u, 0120000u));
         expect(guest.ask(kReadlink, link.node).body == std::string{"out/kept/note"});
@@ -299,7 +299,7 @@ UTest Xfs__ADirectoryIsReadAndWrittenThroughRequests{"Xfs.ADirectoryIsReadAndWri
 
 UTest Xfs__AFileRemovedWhileOpenIsStillRead{"Xfs.AFileRemovedWhileOpenIsStillRead", tag{"serve"}, clause{"XFS-SERVE"}, [] {
     const auto shared = scratch("open");
-    if (!volume_has(shared.get(), kal::fs::remove_open)) return;
+    if (!volume_has(shared.get(), kal::fs::remove_open)) skip("this volume removes no file that is open");
     write(shared.get(), "a", "first");
     write(shared.get(), "b", "second");
     serve::Server server {shared.get(), {.open_files = 1}};
@@ -378,12 +378,18 @@ UTest Xfs__NothingOutsideTheDirectoryIsReached{"Xfs.NothingOutsideTheDirectoryIs
     expect(eq(guest.lookup(kRoot, std::string(256, 'n')).error, kNameTooLong));
     expect(eq(guest.create(kRoot, "../made").first.error, kInvalid));
     expect(eq(guest.remove(kUnlink, kRoot, "../secret"), kInvalid));
+    // A volume may read a backslash as a separator: a name with one never goes through another.
+    expect(ne(guest.lookup(kRoot, "dir\\file").error, 0));
+    expect(eq(guest.create(kRoot, "dir\\made").first.error, kInvalid));
+    expect(!there(shared.get(), "dir/made") && !there(shared.get(), "dir\\made"));
+    // One that the directory lists whole is that file.
+    if (try_write(shared.get(), "odd\\name", "o")) expect(eq(guest.lookup(kRoot, "odd\\name").error, 0));
     const auto dir = guest.lookup(kRoot, "dir");
     const auto file = guest.lookup(dir.node, "file");
     expect(eq(guest.rename(dir.node, "file", kRoot, "../taken"), kInvalid));
     expect(eq(guest.lookup(file.node, "x").error, kNotDirectory));
 
-    if (volume_has(shared.get(), kal::fs::make_links)) {
+    if (can_link(shared.get())) {
         make_link(shared.get(), "up", "..");
         const auto up = guest.lookup(kRoot, "up");
         expect(eq(guest.lookup(up.node, "secret").error, kNotDirectory));

@@ -301,7 +301,9 @@ Result<Placed> lay_out(History& history, const Listing& listing, kal_dir into,
             files.emplace_back(&path, &entry);
         }
         if (made) continue;
-        if (!not_held(made.error())) return std::unexpected(made.error());
+        // A volume that holds links may refuse to make them for this program.
+        const bool refused_link = entry.kind == Kind::link && made.error().cause == Cause::not_allowed;
+        if (!not_held(made.error()) && !refused_link) return std::unexpected(made.error());
         missing.insert(path);
         out.unplaced.push_back(path);
     }
@@ -667,15 +669,18 @@ Result<std::string> lay_frozen(History& history, kal_dir area, const ContentId& 
     } else {
         const auto making = at + ".new";
         if (auto cleared = remove_all(area, making); !cleared) return std::unexpected(cleared.error());
-        auto into = make_directories(area, making);
-        if (!into) return std::unexpected(into.error());
-        // A second name writes into what the store holds: only where the tree can be given out to be read.
-        const auto placed = lay_out(history, *listing, into->get(), [](const std::string&, Kind) { return true; },
-                                    volume_has(into->get(), kal::fs::attenuate));
-        if (!placed) return std::unexpected(placed.error());
-        if (!placed->unplaced.empty())
-            return fail(Cause::unsupported, std::format("this volume cannot hold {} beside the names like it",
-                                                        placed->unplaced.front()));
+        {
+            auto into = make_directories(area, making);
+            if (!into) return std::unexpected(into.error());
+            // A second name writes into what the store holds: only where the tree can be given out to be read.
+            const auto placed = lay_out(history, *listing, into->get(), [](const std::string&, Kind) { return true; },
+                                        volume_has(into->get(), kal::fs::attenuate));
+            if (!placed) return std::unexpected(placed.error());
+            if (!placed->unplaced.empty())
+                return fail(Cause::unsupported, std::format("this volume cannot hold {} as the version has it",
+                                                            placed->unplaced.front()));
+        }
+        // Renamed with no handle left on it.
         if (auto named = rename_name(area, making, area, at); !named) return std::unexpected(named.error());
     }
     history.laid().insert(at);
@@ -705,6 +710,15 @@ Result<Directory> apart_over(kal_dir area, const std::string& laid, const std::s
     return Directory{out};
 }
 
+// What the volume says the time is, on the clock that says when a file was changed: of a directory made now.
+Result<std::int64_t> volume_time(kal_dir area, const std::string& at) {
+    if (auto made = make_directory(area, at); !made) return std::unexpected(made.error());
+    const auto there = look(area, at);
+    if (!there) return std::unexpected(there.error());
+    if (auto removed = remove_name(area, at); !removed) return std::unexpected(removed.error());
+    return there->changed_ns != 0 ? there->changed_ns : now_ns();
+}
+
 }  // namespace
 
 // Makes the directory of a branch apart. False where that cannot be done here, and nothing is left.
@@ -717,17 +731,14 @@ Result<bool> WorkingDirectory::State::derive_apart() {
         const auto laid = lay_frozen(*place.history, area, base.tree, shown(view));
         if (!laid && laid.error().cause != Cause::unsupported) return std::unexpected(laid.error());
         if (laid) {
-            // Made anew after the laying: what the volume says of its making is after all that was laid, on
-            // the clock that says when a file was changed.
-            if (auto removed = remove_all(area, at() + "/kept"); !removed) return std::unexpected(removed.error());
-            if (auto anew = make_directories(area, at() + "/kept"); !anew) return std::unexpected(anew.error());
-            const auto there = look(area, at() + "/kept");
-            if (!there) return std::unexpected(there.error());
-            const auto made = there->changed_ns != 0 ? there->changed_ns : now_ns();
             auto out = apart_over(area, *laid, at());
             if (out) {
+                // Taken now, when the handle is made and nobody else has it: all that was laid, or copied by
+                // the environment to keep changes apart, was changed before.
+                const auto made = volume_time(area, at() + "/made");
+                if (!made) return std::unexpected(made.error());
                 files = std::move(*out);
-                apart = {*laid, made};
+                apart = {*laid, *made};
                 return true;
             }
             if (out.error().cause != Cause::unsupported) return std::unexpected(out.error());
@@ -779,7 +790,7 @@ Result<WorkingDirectory> WorkingDirectory::derive(const Place& place, const Orig
     if (!lock) return std::unexpected(lock.error());
     state->lock = std::move(*lock);
     // What a derivation that did not finish left.
-    for (const auto* left : {"/files", "/kept", "/index", "/state", "/state.new"})
+    for (const auto* left : {"/files", "/kept", "/made", "/index", "/state", "/state.new"})
         if (auto cleared = remove_all(area, at + left); !cleared) return std::unexpected(cleared.error());
     if (auto written = write_state(area, at, {state->base.id, {}, false, state->lists}); !written)
         return std::unexpected(written.error());

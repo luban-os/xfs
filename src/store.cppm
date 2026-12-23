@@ -247,8 +247,9 @@ Result<Amount> files_beneath(kal_dir base, const std::string& at) {
         const auto directory = std::move(todo.back());
         todo.pop_back();
         const auto names = list(base, directory);
-        // What a program is removing while this counts it is not counted.
-        if (!names && names.error().cause == Cause::not_found) continue;
+        // What a program is removing while this counts it, and what the environment keeps to itself, is
+        // not counted.
+        if (!names && (names.error().cause == Cause::not_found || names.error().cause == Cause::not_allowed)) continue;
         if (!names) return std::unexpected(names.error());
         for (const auto& [name, what] : *names) {
             if (what.node == Node::directory) todo.push_back(directory + "/" + name);
@@ -400,13 +401,17 @@ Result<void> Scope::drop(std::string_view branch) {
     if (!info) return std::unexpected(info.error());
     if (info->node == Node::directory) {
         // Refused while it is open: opening takes its lock.
+        std::optional<File> held;
         if (volume_has(place_.area->get(), kal::fs::locks)) {
             auto lock = File::open(place_.area->get(), at + "/lock",
                                    kal::fs::open::read | kal::fs::open::write | kal::fs::open::create);
             if (!lock) return std::unexpected(lock.error());
             if (kal::fs::lock_range(lock->get(), 0, 0, kal::fs::lock::exclusive) != kal_ok)
                 return fail(Cause::busy, "the branch's working directory is open");
+            held = std::move(*lock);
         }
+        // Where a file that is open is not removed, the lock goes first.
+        if (!volume_has(place_.area->get(), kal::fs::remove_open)) held.reset();
         if (auto removed = remove_all(place_.area->get(), at); !removed) return removed;
     }
     return place_.history->storage().erase(under("scopes", branch));
@@ -505,13 +510,14 @@ Result<Usage> Store::usage() {
     const auto working = working_directories(area);
     if (!working) return std::unexpected(working.error());
     for (const auto& [scope, branch] : *working) {
-        // Of a copy the files, of a branch kept apart what was written.
+        // Of a copy the files; of a branch kept apart all that the environment keeps for it, however it
+        // arranges that. What it shares with the version is counted too where it cannot be told.
         const auto at = "work/" + scope + "/" + branch;
         auto amount = files_beneath(area, at + "/files");
-        const auto apart = files_beneath(area, at + "/kept/changes");
+        const auto kept = files_beneath(area, at + "/kept");
         if (!amount) return std::unexpected(amount.error());
-        if (!apart) return std::unexpected(apart.error());
-        amount->count += apart->count, amount->bytes += apart->bytes;
+        if (!kept) return std::unexpected(kept.error());
+        amount->count += kept->count, amount->bytes += kept->bytes;
         out.working.emplace_back(decode_name(scope) + "/" + decode_name(branch), *amount);
     }
     return out;

@@ -168,6 +168,15 @@ std::string link_target(kal_dir base, std::string_view path) {
     return n < 0 ? std::string{"?"} : std::string{target.data(), static_cast<std::size_t>(n)};
 }
 
+// Whether links are made here: a volume may hold them and still refuse them to this program.
+bool can_link(kal_dir dir) {
+    if (!volume_has(dir, kal::fs::make_links)) return false;
+    constexpr std::string_view name = "link-probe";
+    if (kal_fs_link_create(dir, name.data(), name.size(), "x", 1, 0) != kal_ok) return false;
+    must_ok(kal_fs_remove(dir, name.data(), name.size()), "removing the probe");
+    return true;
+}
+
 void make_link(kal_dir base, std::string_view path, std::string_view target) {
     const auto where = at(base, path, true);
     must_ok(kal_fs_link_create(where->dir.get(), where->name.data(), where->name.size(), target.data(), target.size(), 0),

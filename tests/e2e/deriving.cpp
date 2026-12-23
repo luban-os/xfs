@@ -68,7 +68,7 @@ E2E Xfs__ABranchLooksAsTheDirectoryDid{"Xfs.ABranchLooksAsTheDirectoryDid", tag{
         World w;
         fill(w.project.get());
         make_dirs(w.project.get(), "empty");
-        if (volume_has(w.project.get(), kal::fs::make_links)) make_link(w.project.get(), "link", "src/a.cpp");
+        if (can_link(w.project.get())) make_link(w.project.get(), "link", "src/a.cpp");
         if (volume_has(w.project.get(), kal::fs::executable)) {
             write(w.project.get(), "run.sh", "true\n");
             set_executable(w.project.get(), "run.sh");
@@ -257,10 +257,10 @@ E2E Xfs__NamesAreAnyBytesAndDirectoriesAnyDepth{"Xfs.NamesAreAnyBytesAndDirector
     write(w.project.get(), deep + "/leaf", "deep\n");
     write(w.project.get(), "space and 'quote'", "q");
     write(w.project.get(), "名字/ü", "u");
-    write(w.project.get(), "line\nend", "n");
+    // A line break and bytes that are not UTF-8, where the volume takes them.
+    const bool broken = try_write(w.project.get(), "line\nend", "n");
     write(w.project.get(), "Case", "upper");
     if (volume_has(w.project.get(), kal::fs::case_sensitive)) write(w.project.get(), "case", "lower");
-    // A name that is not UTF-8, where the volume takes one.
     const bool raw = try_write(w.project.get(), "raw-\xff\xfe", "raw");
     auto scope = must(w.store.scope("A Scope/with?odd*bytes"));
     const auto version = must(scope.record(w.project.get(), std::string{"label\n\0x", 8})).version;
@@ -269,7 +269,7 @@ E2E Xfs__NamesAreAnyBytesAndDirectoriesAnyDepth{"Xfs.NamesAreAnyBytesAndDirector
     auto other = must(scope.derive(version, "branch/one"));
     expect(must(scope.branches()) == Lines{"Branch/One", "branch/one"});
     expect(eq(read(work.directory(), deep + "/leaf"), std::string{"deep\n"}));
-    expect(eq(read(work.directory(), "line\nend"), std::string{"n"}));
+    if (broken) expect(eq(read(work.directory(), "line\nend"), std::string{"n"}));
     if (raw) expect(eq(read(work.directory(), "raw-\xff\xfe"), std::string{"raw"}));
     expect(must(work.changes()).changes.empty());
     write(work.directory(), deep + "/leaf", "changed\n");
@@ -393,7 +393,8 @@ E2E Xfs__ABranchKeptApartIsNotACopy{"Xfs.ABranchKeptApartIsNotACopy", tag{"deriv
     auto work = must(scope.derive(version, "agent"));
     auto other = must(scope.derive(version, "other"));
     expect(work.way() == Way::apart && other.way() == Way::apart);
-    for (const auto& [name, amount] : must(w.store.usage()).working) expect(amount == xfs::Amount{}) << name;
+    // What the environment keeps in its own directory is its own affair: no copy was made.
+    expect(!there(w.store_at.get(), "work/project/agent/files") && there(w.store_at.get(), "work/project/agent/kept"));
 
     // Two files of the same contents are two files: the one written does not take the other with it.
     write(work.directory(), "a", "written");

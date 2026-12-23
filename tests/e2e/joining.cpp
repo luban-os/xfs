@@ -136,7 +136,8 @@ E2E Xfs__AVersionIsWrittenBackOnlyOverWhatIsExpected{"Xfs.AVersionIsWrittenBackO
     write(at, "to-dir", "file");
     write(at, "to-file/a", "a");
     write(at, "gone/deep/x", "x");
-    if (volume_has(at, kal::fs::make_links)) make_link(at, "link", "keep");
+    const bool links = can_link(at);
+    if (links) make_link(at, "link", "keep");
     set_time(at, "keep", 5'000'000'000);
     const auto before = w.record();
     const auto was = shape(at);
@@ -151,7 +152,7 @@ E2E Xfs__AVersionIsWrittenBackOnlyOverWhatIsExpected{"Xfs.AVersionIsWrittenBackO
     write(in, "to-file", "now a file");
     remove(in, "gone");
     write(in, "added/deep", "d");
-    if (volume_has(at, kal::fs::make_links)) {
+    if (links) {
         remove(in, "link");
         make_link(in, "link", "change");
     }

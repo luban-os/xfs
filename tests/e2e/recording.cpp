@@ -222,6 +222,7 @@ public:
 E2E Xfs__AFileThatGoesWhileItIsReadIsNotInTheRecord{"Xfs.AFileThatGoesWhileItIsReadIsNotInTheRecord", tag{"record"},
                                                     clause{"XFS-RECORD"}, [] {
     const Dir project = scratch("project");
+    if (!volume_has(project.get(), kal::fs::remove_open)) skip("this volume removes no file that is open");
     const auto name = [](int i) { return std::format("d{}/f{:03}", i % 4, i); };
     for (int i = 0; i < 200; ++i) write(project.get(), name(i), std::format("content {}", i));
     const auto storage = std::make_shared<Vanishing>();

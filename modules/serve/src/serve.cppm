@@ -480,7 +480,25 @@ struct Server::State {
         if (at.info.kind != kal_node_directory) return {e_notdir};
         Found out;
         out.path = at.path.empty() ? *name : at.path + "/" + *name;
+        if (const int error = leads_elsewhere(parent, at.path, *name)) return {error};
         return out;
+    }
+
+    // A volume may take a backslash for a separator besides `/`, and a name with one in it is then a path,
+    // walked through whatever stands at its first part, a link included. Such a name is taken when the
+    // directory lists it whole, which a volume that reads it as a path never does, or when nothing is there
+    // to walk through.
+    int leads_elsewhere(std::uint64_t parent, const std::string& above, std::string_view name) {
+        const auto cut = name.find('\\');
+        if (cut == name.npos) return 0;
+        std::vector<Listed> listed;
+        if (const int error = listing_of(parent, listed)) return error;
+        if (std::ranges::contains(listed, name, &Listed::name)) return 0;
+        const auto first = name.substr(0, cut);
+        if (first.empty() || first == "." || first == "..") return e_inval;
+        kal_node_info info;
+        const auto there = above.empty() ? std::string{first} : above + "/" + std::string{first};
+        return look(root, there, info) == kal_err_not_found ? 0 : e_inval;
     }
 
     // --- what is said of a node -------------------------------------------------------------------
