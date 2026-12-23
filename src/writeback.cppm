@@ -32,7 +32,8 @@ struct WriteBack {
 // Writes into `to` what differs between `expected` and `target`; what is the same in both stays as it is
 // there, whoever changed it. Fails, and changes nothing, when a path that differs is neither as `expected`
 // has it nor as `target` does; the error names the version what is there was recorded as. A writing that
-// ended half way is finished by asking again.
+// ended half way is finished by asking again. What such a one left in `to` goes with the next that succeeds,
+// where the history holds the contents of all of it; otherwise it stays, whole, and is noted.
 Result<WrittenBack> write_back(History& history, kal_dir to, const WriteBack& what);
 
 }  // namespace luban::xfs
@@ -232,6 +233,55 @@ Result<void> apply(History& history, kal_dir to, const std::string& staging, con
     return {};
 }
 
+// Whether the history holds the contents of everything at `at`: nothing is lost where that goes.
+Result<bool> all_held(History& history, kal_dir to, const std::string& at) {
+    std::vector<std::string> todo {at};
+    while (!todo.empty()) {
+        const auto directory = std::move(todo.back());
+        todo.pop_back();
+        const auto names = list(to, directory);
+        if (!names) return std::unexpected(names.error());
+        for (const auto& [name, info] : *names) {
+            const auto path = directory + "/" + name;
+            ContentId id;
+            if (info.node == Node::directory) {
+                todo.push_back(path);
+                continue;
+            } else if (info.node == Node::link) {
+                const auto target = read_link(to, path);
+                if (!target) return std::unexpected(target.error());
+                id = ContentId::of(*target);
+            } else if (info.node == Node::file) {
+                auto file = File::open(to, path, kal::fs::open::read);
+                if (!file) return std::unexpected(file.error());
+                ContentHash hash;
+                std::vector<std::byte> piece(1 << 16);
+                for (std::size_t n = 1; n != 0;) {
+                    const auto got = file->read(piece);
+                    if (!got) return std::unexpected(got.error());
+                    n = *got;
+                    hash.update(std::span{piece}.first(n));
+                }
+                id = hash.finish();
+            } else {
+                return false;
+            }
+            const auto held = history.storage().size(Shelf::contents, id);
+            if (!held) return std::unexpected(held.error());
+            if (!*held) return false;
+        }
+    }
+    return true;
+}
+
+// What a writing that did not finish left at `at`, removed where that loses nothing. False: it stays.
+bool cleared(History& history, kal_dir to, const std::string& at) {
+    const auto there = look(to, at);
+    if (!there || there->node != Node::directory) return false;
+    const auto held = all_held(history, to, at);
+    return held && *held && remove_all(to, at).has_value();
+}
+
 // After a writing that failed: what was moved aside and has no successor goes back. False when something
 // could not, and is still where it was put.
 bool put_back(kal_dir to, const Aside& aside) {
@@ -274,8 +324,6 @@ Result<WrittenBack> write_back(History& history, kal_dir to, const WriteBack& wh
     if (!last) return std::unexpected(last.error());
     WrittenBack out;
     out.notes = std::move(now->notes);
-    for (const auto& left : now->present)
-        out.notes.push_back({left, "left by a writing that did not finish: look before removing it"});
     auto before = history.put_version(*tree, *last ? std::vector{**last} : std::vector<ContentId>{}, "before writing");
     if (!before) return std::unexpected(before.error());
     if (auto kept = history.move(what.before_name, *last, before->id); !kept) return std::unexpected(kept.error());
@@ -321,8 +369,10 @@ Result<WrittenBack> write_back(History& history, kal_dir to, const WriteBack& wh
         error.what += "; the directory as it was is the version " + out.before.id.text();
         return std::unexpected(std::move(error));
     }
-    auto cleared = remove_all(to, staging);
-    if (!cleared) return std::unexpected(cleared.error());
+    if (auto removed = remove_all(to, staging); !removed) return std::unexpected(removed.error());
+    for (const auto& left : now->present)
+        if (!cleared(history, to, left))
+            out.notes.push_back({left, "left by a writing that did not finish: look before removing it"});
     return out;
 }
 

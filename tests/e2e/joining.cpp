@@ -363,17 +363,23 @@ E2E Xfs__AWritingThatStoppedHalfWayIsFinished{"Xfs.AWritingThatStoppedHalfWayIsF
     write(work.directory(), "b", "2");
     remove(work.directory(), "c");
     const auto next = must(work.commit("run")).version;
-    // As an end in the middle leaves it: some of it written, and a file staged.
+    // As an end in the middle leaves it: some of it written, a file staged and one moved out of the way. Another
+    // such directory holds something no version has.
     write(at, "a", "2");
     remove(at, "c");
     write(at, ".xfs-writing-old/new-1", "2");
+    write(at, ".xfs-writing-old/old-0", "1");
+    write(at, ".xfs-writing-kept/new-0", "2");
+    write(at, ".xfs-writing-kept/more/mine", "in no version");
     const auto written = must(w.scope.write_back(next, at, before));
     // `b` is written; `a`, written already, is given the time the version says.
     expect(std::ranges::contains(written.written, std::string{"b"}) && written.removed.empty());
     expect(eq(node(at, "a").modified, node(work.directory(), "a").modified));
     expect(eq(read(at, "b"), std::string{"2"}));
-    expect(there(at, ".xfs-writing-old/new-1")) << "what an unfinished writing left is said, not removed";
-    expect(std::ranges::any_of(written.notes, [](const auto& n) { return n.path == ".xfs-writing-old"; }));
+    expect(!there(at, ".xfs-writing-old")) << "what the history holds all of goes";
+    expect(there(at, ".xfs-writing-kept/new-0") && there(at, ".xfs-writing-kept/more/mine")) << "the rest stays, whole";
+    expect(std::ranges::any_of(written.notes, [](const auto& n) { return n.path == ".xfs-writing-kept"; }));
+    expect(std::ranges::none_of(written.notes, [](const auto& n) { return n.path == ".xfs-writing-old"; }));
 }};
 
 E2E Xfs__AWritingNeverTakesWhatNoVersionHolds{"Xfs.AWritingNeverTakesWhatNoVersionHolds", tag{"write-back"},
