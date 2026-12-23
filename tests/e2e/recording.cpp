@@ -184,6 +184,11 @@ E2E Xfs__RulesSayWhatIsRecorded{"Xfs.RulesSayWhatIsRecorded", tag{"record"}, cla
     auto plain = must(opened.scope("carry"));
     auto other = must(plain.derive(version, "plain"));
     expect(!there(other.directory(), ".env"));
+    // But for what is taken out of a list, wherever in it that stands: it is recorded like any other.
+    write(project.get(), "src/.env", "key");
+    const auto but = must(must(opened.scope("but", {{}, {"!/src", ".env"}, {}, 0})).record(project.get(), "r")).version;
+    auto       all = must(must(opened.scope("but")).derive(but, "plain"));
+    expect(there(all.directory(), "src/.env") && !there(all.directory(), ".env"));
 }};
 
 E2E Xfs__ARecordGrowsOnlyWhenSomethingChanged{"Xfs.ARecordGrowsOnlyWhenSomethingChanged", tag{"record"},

@@ -38,7 +38,7 @@ XFS-CHANGES
 XFS-CHANGE-TIME
 
 # rules say what is not recorded, what is carried into a branch without entering the history, and what
-# alone is recorded; nothing carried reaches the store
+# alone is recorded; nothing carried reaches the store; a list may take out names of what it takes in
 XFS-RECORD-RULES
 
 # a name is any bytes a volume takes, and a directory any depth

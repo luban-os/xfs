@@ -9,7 +9,8 @@ export namespace luban::xfs {
 // Patterns over paths with `/` between the parts. `*` stands for any run of bytes within one part and
 // `?` for one. A pattern of one part names it at any depth (`*.log`, `.env`); one with a `/` is read
 // from the top (`build/cache`, `/target`), and so is every pattern of a list of what alone is taken.
-// What a matched directory holds is matched with it.
+// What a matched directory holds is matched with it. One that begins with `!` takes out what it names, wherever in the
+// list it stands (`.env`, `!deploy`: each `.env` but those beneath `deploy`).
 class Patterns {
 public:
     Patterns() = default;
@@ -23,7 +24,8 @@ private:
         std::vector<std::string> parts;
         bool                     anywhere;                 // one part, at any depth
     };
-    std::vector<Pattern> patterns_;
+    bool matches(const Pattern& pattern, const std::vector<std::string_view>& path) const;
+    std::vector<Pattern> patterns_, but_;
     bool                 fold_ { false };                 // capitals are not told apart
 };
 
@@ -82,20 +84,25 @@ bool agree(const std::vector<std::string>& pattern, const std::vector<std::strin
 }  // namespace
 
 Patterns::Patterns(const std::vector<std::string>& patterns, bool fold, bool from_top) : fold_(fold) {
-    for (const auto& text : patterns) {
+    for (std::string_view text : patterns) {
+        auto& into = text.starts_with('!') ? but_ : patterns_;
+        if (&into == &but_) text.remove_prefix(1);
         Pattern pattern {parts_of(text) | std::ranges::to<std::vector<std::string>>(), false};
         pattern.anywhere = !from_top && pattern.parts.size() == 1 && !text.starts_with('/');
-        if (!pattern.parts.empty()) patterns_.push_back(std::move(pattern));
+        if (!pattern.parts.empty()) into.push_back(std::move(pattern));
     }
+}
+
+bool Patterns::matches(const Pattern& pattern, const std::vector<std::string_view>& path) const {
+    if (pattern.anywhere)
+        return std::ranges::any_of(path, [&](std::string_view part) { return glob(pattern.parts[0], part, fold_); });
+    return path.size() >= pattern.parts.size() && agree(pattern.parts, path, fold_);
 }
 
 bool Patterns::match(std::string_view path) const {
     const auto parts = parts_of(path);
-    return std::ranges::any_of(patterns_, [&](const Pattern& pattern) {
-        if (pattern.anywhere)
-            return std::ranges::any_of(parts, [&](std::string_view part) { return glob(pattern.parts[0], part, fold_); });
-        return parts.size() >= pattern.parts.size() && agree(pattern.parts, parts, fold_);
-    });
+    const auto one   = [&](const Pattern& pattern) { return matches(pattern, parts); };
+    return std::ranges::any_of(patterns_, one) && std::ranges::none_of(but_, one);
 }
 
 bool Patterns::may_match_beneath(std::string_view directory) const {

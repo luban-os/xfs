@@ -138,7 +138,7 @@ then gives the handle back (`Scope::working`).
 
 `<list>` says which list an item is of: `s` names not recorded, `c` carried and not recorded, `o` the only
 names recorded, `u` hidden, `r` read-only, `O` the only names shown, `x` names of the version that this volume
-could not hold.
+could not hold. An item that begins with `!` takes what it names out of its list.
 
 The name of a laid out version is its tree, followed where not all of it is shown by `-` and 16 hex digits
 of the SHA-256 of the names left out. Collecting removes those that no branch reads, and they are made again
