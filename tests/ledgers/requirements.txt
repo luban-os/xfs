@@ -90,7 +90,8 @@ XFS-SERVE-BOUNDS
 # a hundred thousand files are opened one after another with a bounded number held open
 XFS-SERVE-MANY
 
-# of a directory that never changes every answer may be kept for good, also that a name is absent;
+# of a directory that never changes every answer may be kept for good, also that a name is absent, and it
+# is read without handles where the client offers that;
 # otherwise a change beneath is seen at the next lookup
 XFS-SERVE-UNCHANGING
 

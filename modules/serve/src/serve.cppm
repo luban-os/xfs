@@ -189,12 +189,15 @@ constexpr std::uint32_t kSetMode = 1, kSetUid = 2, kSetGid = 4, kSetSize = 8, kS
 constexpr std::uint32_t kKeepCache = 2, kCacheDirectory = 8;
 constexpr std::uint32_t kAsyncRead = 1, kBigWrites = 32, kAutoInvalidate = 1u << 12,
                         kParallelDirectories = 1u << 18, kMaxPages = 1u << 22, kCacheLinks = 1u << 23;
+// The client goes on without a handle when an opening is answered "not done here".
+constexpr std::uint32_t kNoOpenSupport = 1u << 17, kNoOpendirSupport = 1u << 24;
 constexpr std::uint32_t kForGood = 1'000'000'000;    // seconds an unchanging answer holds
 constexpr std::uint64_t kRoot = 1;
 constexpr std::size_t kNameLimit = 255;
 constexpr std::size_t kPiece = 960;                  // bytes of a path given to openkal at once
 constexpr std::size_t kHandles = 1 << 20;            // open handles, and files kept for names that went
 constexpr std::size_t kPinned = 4096;
+constexpr std::size_t kListings = 64;                // listings kept of directories read without a handle
 
 // --- Bytes in pieces ------------------------------------------------------------------------------
 
@@ -408,12 +411,18 @@ struct Server::State {
     std::uint64_t next_node { kRoot + 1 };
     std::uint64_t next_handle { 1 };
     std::size_t   pinned { 0 };
+    // Of an unchanging directory, where the client offered it: files, and directories, are read by node.
+    std::atomic<bool> without_open { false };
+    std::atomic<bool> without_opendir { false };
+    using Names = std::shared_ptr<const std::vector<Listed>>;
+    std::list<std::pair<std::uint64_t, Names>> listings;    // under `table`, the last used first
 
     void reset() {
         const std::lock_guard guard {table};
-        nodes.clear(), children.clear(), handles.clear(), open_files.clear(), found.clear();
+        nodes.clear(), children.clear(), handles.clear(), open_files.clear(), found.clear(), listings.clear();
         nodes.emplace(kRoot, Node{0, "", 1});
         pinned = 0;
+        without_open = without_opendir = false;
     }
 
     bool writable_allowed() const { return !options.unchanging && !options.read_only; }
@@ -557,6 +566,7 @@ struct Server::State {
             const auto known = children.find({parent, at->second.name});
             if (known != children.end() && known->second == id) children.erase(known);
             close_cached(id);
+            listings.remove_if([id](const auto& held) { return held.first == id; });
             nodes.erase(at);
             const auto above = nodes.find(parent);
             if (above == nodes.end()) return;
@@ -686,6 +696,8 @@ struct Server::State {
         out.major = 7, out.minor = 31;
         if (asked.major > 7) return with(out);    // asked again, in this version
         out.minor = std::min(asked.minor, 31u);
+        without_open    = options.unchanging && (asked.flags & kNoOpenSupport) != 0;
+        without_opendir = options.unchanging && (asked.flags & kNoOpendirSupport) != 0;
         out.readahead = asked.readahead;
         out.flags = asked.flags
                   & (kAsyncRead | kBigWrites | kParallelDirectories | kMaxPages
@@ -800,6 +812,8 @@ struct Server::State {
         if (!in.take(asked)) return fault(e_inval);
         const bool writing = (asked.flags & 3) != 0;
         if (writing && !writable_allowed()) return fault(e_rofs);
+        // Taken for success and not asked again: reading then says the node alone.
+        if (without_open) return fault(e_nosys);
         const std::shared_lock guard {names};
         const auto [error, file] = file_of(header.node, writing);
         if (error) return fault(error);
@@ -971,8 +985,10 @@ struct Server::State {
     Reply do_read(const InHeader& header, In& in, const Out& out) {
         ReadIn asked;
         if (!in.take(asked)) return fault(e_inval);
-        const auto handle = handle_of(asked.handle, false);
-        if (!handle || handle->first != header.node) return fault(e_badf);
+        if (!without_open) {
+            const auto handle = handle_of(asked.handle, false);
+            if (!handle || handle->first != header.node) return fault(e_badf);
+        }
         std::pair<int, Held> file;
         {
             const std::shared_lock guard {names};
@@ -997,6 +1013,8 @@ struct Server::State {
     Reply do_write(const InHeader& header, In& in) {
         WriteIn asked;
         if (!in.take(asked)) return fault(e_inval);
+        // With no handle to have been refused one, this is where writing is.
+        if (!writable_allowed()) return fault(e_rofs);
         if (asked.size > in.left() || asked.size > options.largest_write) return fault(e_inval);
         const auto handle = handle_of(asked.handle, false);
         if (!handle || handle->first != header.node || !handle->second) return fault(e_badf);
@@ -1038,6 +1056,7 @@ struct Server::State {
     Reply do_fsync(In& in) {
         FsyncIn asked;
         if (!in.take(asked)) return fault(e_inval);
+        if (without_open) return {};    // only ever read
         const auto handle = handle_of(asked.handle, false);
         if (!handle) return fault(e_badf);
         if (!handle->second) return {};
@@ -1052,6 +1071,7 @@ struct Server::State {
     }
 
     Reply do_opendir(const InHeader& header) {
+        if (without_opendir) return fault(e_nosys);
         const std::shared_lock guard {names};
         const auto now = node_now(header.node);
         if (now.error) return fault(now.error);
@@ -1091,10 +1111,53 @@ struct Server::State {
         return error == kal_ok ? 0 : errno_of(error);
     }
 
+    // What a listing says from `offset` on, as much of it as there is room for.
+    static Reply entries(const std::vector<Listed>& listing, std::uint64_t offset, std::size_t room) {
+        Reply reply;
+        for (auto i = offset; i < listing.size(); ++i) {
+            const auto& entry = listing[i];
+            const Dirent dirent {entry.ino, i + 1, static_cast<std::uint32_t>(entry.name.size()), entry.type};
+            const auto whole = (sizeof dirent + entry.name.size() + 7) / 8 * 8;
+            if (reply.body.size() + whole > room) break;
+            const auto end = reply.body.size() + whole;
+            reply.body.append(reinterpret_cast<const char*>(&dirent), sizeof dirent);
+            reply.body += entry.name;
+            reply.body.resize(end, '\0');
+        }
+        return reply;
+    }
+
+    // The listing of a directory that never changes, in an order that is the same each time it is taken: an
+    // offset into it stays good when the one kept was let go.
+    std::pair<int, Names> listing_by_node(std::uint64_t id) {
+        {
+            const std::lock_guard held {table};
+            const auto at = std::ranges::find(listings, id, &std::pair<std::uint64_t, Names>::first);
+            if (at != listings.end()) {
+                listings.splice(listings.begin(), listings, at);
+                return {0, listings.front().second};
+            }
+        }
+        std::vector<Listed> listed;
+        if (const int error = listing_of(id, listed)) return {error, {}};
+        std::ranges::sort(listed.begin() + 2, listed.end(), {}, &Listed::name);    // after `.` and `..`
+        auto names_ = std::make_shared<const std::vector<Listed>>(std::move(listed));
+        const std::lock_guard held {table};
+        listings.emplace_front(id, names_);
+        while (listings.size() > kListings) listings.pop_back();
+        return {0, names_};
+    }
+
     Reply do_readdir(const InHeader& header, In& in, const Out& out) {
         ReadIn asked;
         if (!in.take(asked)) return fault(e_inval);
+        const std::size_t room = std::min<std::size_t>(asked.size, out.room() - sizeof(OutHeader));
         const std::shared_lock guard {names};
+        if (without_opendir) {
+            const auto [error, listing] = listing_by_node(header.node);
+            if (error) return fault(error);
+            return entries(*listing, asked.offset, room);
+        }
         const auto handle = handle_of(asked.handle, true);
         if (!handle || handle->first != header.node) return fault(e_badf);
         bool begin = asked.offset == 0;
@@ -1112,23 +1175,10 @@ struct Server::State {
             if (at == handles.end()) return fault(e_badf);
             at->second.listing = std::move(listing);
         }
-        const std::size_t room = std::min<std::size_t>(asked.size, out.room() - sizeof(OutHeader));
-        Reply reply;
         const std::lock_guard held {table};
         const auto at = handles.find(asked.handle);
         if (at == handles.end()) return fault(e_badf);
-        const auto& listing = at->second.listing;
-        for (auto i = asked.offset; i < listing.size(); ++i) {
-            const auto& entry = listing[i];
-            const Dirent dirent {entry.ino, i + 1, static_cast<std::uint32_t>(entry.name.size()), entry.type};
-            const auto whole = (sizeof dirent + entry.name.size() + 7) / 8 * 8;
-            if (reply.body.size() + whole > room) break;
-            const auto end = reply.body.size() + whole;
-            reply.body.append(reinterpret_cast<const char*>(&dirent), sizeof dirent);
-            reply.body += entry.name;
-            reply.body.resize(end, '\0');
-        }
-        return reply;
+        return entries(at->second.listing, asked.offset, room);
     }
 
     Reply do_statfs() {
@@ -1166,8 +1216,9 @@ struct Server::State {
             case Op::release:
             case Op::releasedir: return do_release(in);
             case Op::fsync:      return do_fsync(in);
-            case Op::flush:
             case Op::fsyncdir:   return {};    // nothing is held back here
+            // Nor is there anything to do when a handle is closed: told so once, the client asks no more.
+            case Op::flush:      return fault(e_nosys);
             case Op::opendir:    return do_opendir(header);
             case Op::readdir:    return do_readdir(header, in, out);
             case Op::statfs:     return do_statfs();

@@ -17,9 +17,12 @@ enum : std::uint32_t {
     kRelease = 18, kFsync = 20, kFlush = 25, kInit = 26, kOpendir = 27, kReaddir = 28, kReleasedir = 29,
     kCreate = 35, kBatchForget = 42, kRename2 = 45
 };
+constexpr int kIsDirectory = 21;
 constexpr int kNoEntry = 2, kBadHandle = 9, kExists = 17, kNotDirectory = 20, kInvalid = 22, kNotEmpty = 39,
               kReadOnly = 30, kNameTooLong = 36, kLoop = 40, kNoSystem = 38, kPermission = 1;
 constexpr std::uint64_t kRoot = 1;
+// What a client offers in INIT: to go on without a handle for a file, and for a directory.
+constexpr std::uint32_t kNoOpen = 1u << 17, kNoOpendir = 1u << 24;
 
 void u32(std::string& to, std::uint32_t value) { to.append(reinterpret_cast<const char*>(&value), 4); }
 void u64(std::string& to, std::uint64_t value) { to.append(reinterpret_cast<const char*>(&value), 8); }
@@ -94,9 +97,9 @@ struct Guest {
         return send(std::move(request), room);
     }
 
-    Answer init() {
+    Answer init(std::uint32_t offered = ~0u) {
         std::string body;
-        u32(body, 7), u32(body, 36), u32(body, 1 << 17), u32(body, ~0u);
+        u32(body, 7), u32(body, 36), u32(body, 1 << 17), u32(body, offered);
         return ask(kInit, 0, body);
     }
     Entry lookup(std::uint64_t parent, std::string_view name) { return entry_of(ask(kLookup, parent, named(name))); }
@@ -167,8 +170,9 @@ struct Guest {
         u64(opening, 0);
         const auto opened = ask(kOpendir, node, opening);
         std::vector<Listed> out;
-        if (opened.error) return out;
-        const auto handle = get64(opened.body, 0);
+        const bool without = opened.error == kNoSystem;    // a client takes this for success
+        if (opened.error && !without) return out;
+        const auto handle = without ? 0 : get64(opened.body, 0);
         for (std::uint64_t offset = 0;;) {
             std::string body;
             u64(body, handle), u64(body, offset), u32(body, at_once);
@@ -182,19 +186,20 @@ struct Guest {
                 at += (24 + length + 7) / 8 * 8;
             }
         }
-        release(node, handle, kReleasedir);
+        if (!without) release(node, handle, kReleasedir);
         return out;
     }
     std::string content(std::uint64_t node) {
         const auto [error, handle] = open(node);
-        if (error) return std::format("error {}", error);
+        const bool without = error == kNoSystem;    // a client takes this for success
+        if (error && !without) return std::format("error {}", error);
         std::string out;
         while (true) {
-            const auto answer = read(node, handle, out.size(), 5000);
+            const auto answer = read(node, without ? 0 : handle, out.size(), 5000);
             if (answer.error || answer.body.empty()) break;
             out += answer.body;
         }
-        release(node, handle);
+        if (!without) release(node, handle);
         return out;
     }
 };
@@ -295,6 +300,56 @@ UTest Xfs__ADirectoryIsReadAndWrittenThroughRequests{"Xfs.ADirectoryIsReadAndWri
     std::string pipe;
     u32(pipe, 010644), u32(pipe, 0), u32(pipe, 0), u32(pipe, 0);
     expect(eq(guest.ask(kMknod, kRoot, pipe + named("pipe")).error, kPermission));
+}};
+
+UTest Xfs__AnUnchangingDirectoryIsReadWithoutHandlesWhereThatIsOffered{
+    "Xfs.AnUnchangingDirectoryIsReadWithoutHandlesWhereThatIsOffered", tag{"serve"}, clause{"XFS-SERVE-UNCHANGING"}, [] {
+    const auto shared = scratch("by-node");
+    write(shared.get(), "d/a", "hello");
+    write(shared.get(), "d/b", "other");
+    std::set<std::string> all {".", "..", "a", "b"};
+    for (int i = 0; i < 40; ++i) {
+        write(shared.get(), std::format("d/f{:02}", i), "");
+        all.insert(std::format("f{:02}", i));
+    }
+    for (const bool unchanging : {true, false}) {
+        for (const std::uint32_t offered : {0u, kNoOpen, kNoOpendir, kNoOpen | kNoOpendir}) {
+            serve::Server server {shared.get(), {.unchanging = unchanging, .open_files = 1}};
+            Guest guest {server};
+            guest.init(offered);
+            const bool files = unchanging && (offered & kNoOpen) != 0;
+            const bool directories = unchanging && (offered & kNoOpendir) != 0;
+            const auto d = guest.lookup(kRoot, "d");
+            const auto a = guest.lookup(d.node, "a");
+            const auto b = guest.lookup(d.node, "b");
+
+            // A file never opened is read by its node where that was agreed, and nowhere else.
+            const auto unopened = guest.read(a.node, 0, 0, 100);
+            expect(files ? unopened.body == "hello" : unopened.error == kBadHandle) << offered << unchanging;
+            expect(eq(guest.open(a.node).first, files ? kNoSystem : 0)) << offered;
+            expect(guest.content(a.node) == std::string{"hello"} && guest.content(b.node) == std::string{"other"});
+            expect(le(server.files_open(), std::size_t{1}));
+            if (files) {
+                expect(eq(guest.read(d.node, 0, 0, 100).error, kIsDirectory));
+                expect(eq(guest.read(999'999, 0, 0, 100).error, kNoEntry));
+                expect(eq(guest.ask(kFsync, a.node, std::string(16, '\0')).error, 0));
+            }
+            if (unchanging) {
+                expect(eq(guest.open(a.node, 1).first, kReadOnly));
+                expect(eq(guest.write(a.node, 0, 0, "x").error, kReadOnly));
+                expect(eq(read(shared.get(), "d/a"), std::string{"hello"}));
+            }
+
+            std::string opening;
+            u64(opening, 0);
+            expect(eq(guest.ask(kOpendir, d.node, opening).error, directories ? kNoSystem : 0)) << offered;
+            // Read a few entries at a time, the whole of it each time.
+            for (int again = 0; again < 2; ++again) expect(names_of(guest.list(d.node, 96)) == all) << offered;
+
+            // There is nothing to do when a handle is closed, and that is said.
+            expect(eq(guest.ask(kFlush, a.node, std::string(24, '\0')).error, kNoSystem));
+        }
+    }
 }};
 
 UTest Xfs__AFileRemovedWhileOpenIsStillRead{"Xfs.AFileRemovedWhileOpenIsStillRead", tag{"serve"}, clause{"XFS-SERVE"}, [] {
@@ -472,6 +527,22 @@ UTest Xfs__AHundredThousandFilesAreOpenedOneAfterAnother{"Xfs.AHundredThousandFi
     }
     expect(eq(errors, 0));
     expect(le(most, serve::Options{}.open_files)) << most;
+
+    // The same again with no handle: a file read by its node is opened all the same, and as few stay open.
+    serve::Server unchanging {shared.get(), {.unchanging = true}};
+    Guest reader {unchanging};
+    reader.init();
+    most = 0;
+    for (int d = 0; d < kDirectories; ++d) {
+        const auto directory = reader.lookup(kRoot, std::format("d{}", d));
+        for (int f = 0; f < kFiles; ++f) {
+            const auto file = reader.lookup(directory.node, std::format("f{}", f));
+            errors += file.error != 0 || reader.read(file.node, 0, 0, 64).error != 0;
+            most = std::max(most, unchanging.files_open());
+        }
+    }
+    expect(eq(errors, 0));
+    expect(le(most, serve::Options{}.open_files) && gt(most, std::size_t{0})) << most;
 }};
 
 UTest Xfs__RequestsFromSeveralThreadsAreAllAnswered{"Xfs.RequestsFromSeveralThreadsAreAllAnswered", tag{"serve"}, clause{"XFS-SERVE"}, [] {
