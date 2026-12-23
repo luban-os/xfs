@@ -59,11 +59,18 @@ public:
     Result<void> move(std::string_view name, const std::optional<ContentId>& from, const std::optional<ContentId>& to);
     void forget();                                          // after something was removed
 
+    // What adds to the history holds `adding` shared, from the first thing it puts to the name that
+    // keeps it; what removes holds it alone, so that nothing put and not yet named is taken for unused.
+    std::shared_mutex& adding() { return adding_; }
+    std::mutex&        laying_out() { return laying_out_; }    // one laid out version is made at a time
+
 private:
     std::shared_ptr<Storage>                         storage_;
     std::mutex                                       lock_;
     std::map<ContentId, std::shared_ptr<const Tree>> trees_;
     std::mutex                                       moving_;
+    std::shared_mutex                                adding_;
+    std::mutex                                       laying_out_;
 };
 
 }  // namespace luban::xfs

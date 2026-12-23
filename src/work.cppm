@@ -670,6 +670,7 @@ Result<Committed> WorkingDirectory::commit(std::string label) {
     if (!state_) return fail(Cause::invalid, "the working directory was discarded");
     const std::lock_guard guard {state_->guard};
     History& history = *state_->place.history;
+    const std::shared_lock adding {history.adding()};
     const auto ref = branch_name(state_->scope, state_->branch);
     const auto head = history.head(ref);
     if (!head) return std::unexpected(head.error());
@@ -748,6 +749,7 @@ Result<std::vector<ContentId>> working_bases(const Place& place) {
 }
 
 Result<Directory> freeze(const Place& place, const Version& version) {
+    const std::lock_guard one {place.history->laying_out()};
     const kal_dir area = place.area->get();
     const auto at = "frozen/" + version.tree.text().substr(version.tree.text().find(':') + 1);
     const auto info = look(area, at);

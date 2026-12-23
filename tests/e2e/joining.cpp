@@ -310,3 +310,55 @@ E2E Xfs__AVersionIsLaidOutToBeReadOnly{"Xfs.AVersionIsLaidOutToBeReadOnly", tag{
     remove(w.store_at.get(), "frozen");
     expect(shape(must(w.scope.freeze(version)).get()) == shape(at));
 }};
+
+namespace {
+
+// A storage that starts `meanwhile` in another thread when a version is about to be put: its contents
+// and trees are in the store then and nothing names them.
+class Meanwhile final : public xfs::Storage {
+public:
+    explicit Meanwhile(std::shared_ptr<xfs::Storage> real) : real_(std::move(real)) {}
+    std::function<void()> meanwhile;
+    std::jthread          other;
+
+    xfs::Result<xfs::Stored> put(Shelf shelf, xfs::Source& source, const xfs::Meta& meta) override {
+        if (shelf == Shelf::versions && meanwhile) {
+            other = std::jthread{std::exchange(meanwhile, nullptr)};
+            std::this_thread::sleep_for(std::chrono::milliseconds{200});    // time it would need to remove them
+        }
+        return real_->put(shelf, source, meta);
+    }
+    xfs::Result<std::optional<std::uint64_t>> size(Shelf shelf, const xfs::ContentId& id) override { return real_->size(shelf, id); }
+    xfs::Result<std::unique_ptr<xfs::Source>> get(Shelf shelf, const xfs::ContentId& id) override { return real_->get(shelf, id); }
+    xfs::Result<std::vector<xfs::ContentId>> list(Shelf shelf) override { return real_->list(shelf); }
+    xfs::Result<void> remove(Shelf shelf, const xfs::ContentId& id) override { return real_->remove(shelf, id); }
+    xfs::Result<std::optional<std::string>> read(std::string_view name) override { return real_->read(name); }
+    xfs::Result<void> write(std::string_view name, std::string_view value) override { return real_->write(name, value); }
+    xfs::Result<void> erase(std::string_view name) override { return real_->erase(name); }
+    xfs::Result<std::vector<std::string>> names(std::string_view under) override { return real_->names(under); }
+
+private:
+    std::shared_ptr<xfs::Storage> real_;
+};
+
+}  // namespace
+
+UTest Xfs__CollectingWaitsForWhatIsBeingAdded{"Xfs.CollectingWaitsForWhatIsBeingAdded", tag{"collect"}, clause{"XFS-COLLECT"}, [] {
+    const auto area    = scratch("meanwhile");
+    const auto project = scratch("project");
+    const auto storage = std::make_shared<Meanwhile>(xfs::memory_storage());
+    auto store = must(xfs::Store::with(storage, area.get()));
+    auto scope = must(store.scope("p"));
+    write(project.get(), "file", "what only the version being made holds");
+
+    std::optional<xfs::Result<xfs::Collected>> collected;
+    storage->meanwhile = [&] { collected = store.collect(); };
+    const auto recorded = must(scope.record(project.get(), "r")).version;
+    storage->other.join();
+    must(std::move(*collected));
+
+    const auto kept = must(scope.compare(recorded, recorded));
+    expect(kept.empty());
+    auto directory = must(scope.freeze(recorded));
+    expect(read(directory.get(), "file") == std::string{"what only the version being made holds"});
+}};

@@ -237,6 +237,7 @@ std::string Scope::under(std::string_view kind, std::string_view name) const {
 }
 
 Result<Recorded> Scope::record(kal_dir from, std::string label) {
+    const std::shared_lock adding {place_.history->adding()};
     History& history = *place_.history;
     const auto cache_name = "cache/" + name_;
     const auto cached = history.storage().read(cache_name);
@@ -281,6 +282,7 @@ Result<WorkingDirectory> Scope::derive(const Version& version, std::string_view 
                                        std::optional<kal_dir> carry_from) {
     const auto name = encoded(branch);
     if (!name) return std::unexpected(name.error());
+    const std::shared_lock adding {place_.history->adding()};
     return WorkingDirectory::derive(place_, {name_, *name, version, rules_, hidden, carry_from});
 }
 
@@ -304,6 +306,7 @@ Result<std::vector<Change>> Scope::compare(const Version& before, const Version&
 }
 
 Result<Merged> Scope::merge(const Version& base, const Version& ours, const Version& theirs, std::string label) {
+    const std::shared_lock adding {place_.history->adding()};
     auto merged = merge_trees(*place_.history, base.tree, ours.tree, theirs.tree);
     if (!merged) return std::unexpected(merged.error());
     auto version = place_.history->put_version(merged->tree, {ours.id, theirs.id}, std::move(label));
@@ -312,10 +315,14 @@ Result<Merged> Scope::merge(const Version& base, const Version& ours, const Vers
 }
 
 Result<WrittenBack> Scope::write_back(const Version& version, kal_dir to, const Version& expected) {
+    const std::shared_lock adding {place_.history->adding()};
     return xfs::write_back(*place_.history, to, {version, expected, rules_, "before/" + name_});
 }
 
-Result<Directory> Scope::freeze(const Version& version) { return xfs::freeze(place_, version); }
+Result<Directory> Scope::freeze(const Version& version) {
+    const std::shared_lock adding {place_.history->adding()};
+    return xfs::freeze(place_, version);
+}
 
 Result<Version> Scope::version(const ContentId& id) { return place_.history->version(id); }
 
@@ -350,6 +357,7 @@ Result<std::vector<std::string>> Scope::branches() {
 Result<void> Scope::move(std::string_view branch, const std::optional<Version>& from, const Version& to) {
     const auto name = encoded(branch);
     if (!name) return std::unexpected(name.error());
+    const std::shared_lock adding {place_.history->adding()};
     return place_.history->move(under("scopes", branch), from ? std::optional{from->id} : std::nullopt, to.id);
 }
 
@@ -375,6 +383,9 @@ Result<void> Scope::drop(std::string_view branch) {
 
 Result<void> Scope::keep(std::string_view name, const Version& version) {
     if (auto ok = encoded(name); !ok) return std::unexpected(ok.error());
+    const std::shared_lock adding {place_.history->adding()};
+    // Only what is still there can be kept.
+    if (auto there = place_.history->version(version.id); !there) return std::unexpected(there.error());
     return place_.history->storage().write(under("kept", name), version.id.text());
 }
 
@@ -415,6 +426,7 @@ Result<Scope> Store::scope(std::string_view name, const Rules& rules) {
 }
 
 Result<Collected> Store::collect() {
+    const std::unique_lock alone {place_.history->adding()};
     // Everything is marked before anything goes, from what the storage holds and nothing remembered: a
     // history that cannot be read loses nothing.
     place_.history->forget();
@@ -442,6 +454,7 @@ Result<Collected> Store::collect() {
 }
 
 Result<Usage> Store::usage() {
+    const std::shared_lock adding {place_.history->adding()};
     Storage& storage = place_.history->storage();
     Usage out;
     for (const auto& [shelf, amount] : {std::pair{Shelf::contents, &out.contents}, std::pair{Shelf::trees, &out.trees},
