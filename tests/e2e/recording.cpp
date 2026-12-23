@@ -170,3 +170,52 @@ E2E Xfs__ALargeFileGoesThroughInPieces{"Xfs.ALargeFileGoesThroughInPieces", tag{
     expect(eq(committed.changes.size(), std::size_t{1}));
     expect(committed.changes[0].after->content == xfs::ContentId::of(large));
 }};
+
+namespace {
+
+// A storage that does `meanwhile` when the first contents arrive: the files are being copied then.
+class Vanishing final : public xfs::Storage {
+public:
+    std::shared_ptr<xfs::Storage> real = xfs::memory_storage();
+    std::function<void()>         meanwhile;
+    std::once_flag                once;
+
+    xfs::Result<xfs::Stored> put(xfs::Shelf shelf, xfs::Source& source, const xfs::Meta& meta) override {
+        if (shelf == xfs::Shelf::contents) std::call_once(once, meanwhile);
+        return real->put(shelf, source, meta);
+    }
+    using Size = xfs::Result<std::optional<std::uint64_t>>;
+    Size size(xfs::Shelf shelf, const xfs::ContentId& id) override { return real->size(shelf, id); }
+    xfs::Result<std::unique_ptr<xfs::Source>> get(xfs::Shelf shelf, const xfs::ContentId& id) override { return real->get(shelf, id); }
+    xfs::Result<std::vector<xfs::ContentId>> list(xfs::Shelf shelf) override { return real->list(shelf); }
+    xfs::Result<void> remove(xfs::Shelf shelf, const xfs::ContentId& id) override { return real->remove(shelf, id); }
+    xfs::Result<std::optional<std::string>> read(std::string_view name) override { return real->read(name); }
+    xfs::Result<void> write(std::string_view name, std::string_view value) override { return real->write(name, value); }
+    xfs::Result<void> erase(std::string_view name) override { return real->erase(name); }
+    xfs::Result<std::vector<std::string>> names(std::string_view under) override { return real->names(under); }
+};
+
+}  // namespace
+
+E2E Xfs__AFileThatGoesWhileItIsReadIsNotInTheRecord{"Xfs.AFileThatGoesWhileItIsReadIsNotInTheRecord", tag{"record"},
+                                                    clause{"XFS-RECORD"}, [] {
+    const Dir project = scratch("project");
+    const auto name = [](int i) { return std::format("d{}/f{:03}", i % 4, i); };
+    for (int i = 0; i < 200; ++i) write(project.get(), name(i), std::format("content {}", i));
+    const auto storage = std::make_shared<Vanishing>();
+    storage->meanwhile = [&] {
+        for (int i = 0; i < 200; i += 2) remove(project.get(), name(i));
+        remove(project.get(), "d3");
+    };
+    xfs::History history {storage};
+    const auto taken = must(xfs::snapshot(history, project.get(), xfs::everything(), {}));
+    std::size_t files = 0;
+    for (const auto& [path, entry] : taken.listing) {
+        if (!path.contains('/')) continue;
+        ++files;
+        expect(there(project.get(), path)) << path;
+        expect(must(history.content_bytes(entry.content)) == read(project.get(), path)) << path;
+    }
+    expect(eq(files, std::size_t{50})) << files;
+    expect(!taken.listing.contains("d3"));
+}};
