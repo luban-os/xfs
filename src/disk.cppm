@@ -3,12 +3,14 @@ export module luban.xfs.disk;
 
 import std;
 import openkal.types;
+import luban.xfs.pack;
 export import luban.xfs.storage;
 
 export namespace luban::xfs {
 
-// The format written here. A store of a later one is refused.
-inline constexpr std::uint32_t kStoreFormat = 1;
+// The format written here. A store of an earlier one becomes of this when it is opened; one of a later
+// is refused.
+inline constexpr std::uint32_t kStoreFormat = 2;
 
 // Opens the store in `at`, or makes one in a directory that is empty. Refused while another has it
 // open: in this program or another.
@@ -25,8 +27,9 @@ namespace {
 constexpr std::string_view kMagic = "luban-xfs-store ";
 constexpr std::array<std::string_view, 3> kShelves {"objects", "trees", "versions"};
 // What a store may hold at its top: a directory with anything else is somebody's own.
-constexpr std::array<std::string_view, 14> kTop {"lock",  "format", "format.new", "objects", "trees", "versions", "scopes",
-                                                 "kept",  "before", "cache",      "rules",   "tmp",   "work",  "recorded"};
+constexpr std::array<std::string_view, 15> kTop {"lock",  "format", "format.new", "objects", "trees", "versions", "scopes",
+                                                 "kept",  "before", "cache",      "rules",   "tmp",   "work",  "recorded",
+                                                 "packs"};
 constexpr std::string_view kFrozen = "frozen";
 constexpr std::string_view kNew    = ".new";
 
@@ -47,13 +50,39 @@ std::optional<std::string> value_of(std::string_view written) {
     return std::string{written.substr(end + 1)};
 }
 
+// Reads until `into` is full or there is no more.
+Result<std::size_t> gather(Source& source, std::span<std::byte> into) {
+    std::size_t done = 0;
+    while (done < into.size()) {
+        const auto n = source.read(into.subspan(done));
+        if (!n) return n;
+        if (*n == 0) break;
+        done += *n;
+    }
+    return done;
+}
+
 class Disk final : public Storage {
 public:
-    Disk(Directory root, File lock) : root_(std::move(root)), lock_(std::move(lock)) {}
+    Disk(Directory root, File lock, std::unique_ptr<Packs> packs)
+        : root_(std::move(root)), lock_(std::move(lock)), packs_(std::move(packs)) {}
 
+    // Small objects go into packs; a larger one is a file, waited for before it is named.
     Result<Stored> put(Shelf shelf, Source& source, const Meta& meta) override {
+        std::vector<std::byte> first(kPackedMost + 1);
+        const auto got = gather(source, first);
+        if (!got) return std::unexpected(got.error());
+        first.resize(*got);
+        if (first.size() <= kPackedMost) {
+            const Stored small {ContentId::of(first), first.size()};
+            const auto there = look(root_.get(), path_of(shelf, small.id));
+            if (!there) return std::unexpected(there.error());
+            if (there->node == Node::file && there->size == small.size) return small;
+            if (auto added = packs_->add(shelf, small.id, first); !added) return std::unexpected(added.error());
+            return small;
+        }
         const auto temporary = "tmp/" + random_name();
-        auto stored = write_temporary(temporary, source, meta);
+        auto stored = write_temporary(temporary, first, source, meta);
         if (stored) {
             if (auto placed = place(temporary, shelf, *stored); !placed) stored = std::unexpected(placed.error());
         }
@@ -63,6 +92,7 @@ public:
     }
 
     Result<std::optional<std::uint64_t>> size(Shelf shelf, const ContentId& id) override {
+        if (const auto packed = packs_->size(shelf, id)) return packed;
         const auto info = look(root_.get(), path_of(shelf, id));
         if (!info) return std::unexpected(info.error());
         if (info->node != Node::file) return std::nullopt;
@@ -70,6 +100,8 @@ public:
     }
 
     Result<std::unique_ptr<Source>> get(Shelf shelf, const ContentId& id) override {
+        auto packed = packs_->get(shelf, id);
+        if (!packed || *packed) return packed;
         auto file = File::open(root_.get(), path_of(shelf, id), kal::fs::open::read);
         if (!file) return std::unexpected(file.error());
         return std::make_unique<File>(std::move(*file));
@@ -79,21 +111,29 @@ public:
         const auto top = std::format("{}/sha256", kShelves[static_cast<std::size_t>(shelf)]);
         const auto groups = xfs::list(root_.get(), top);
         if (!groups) return std::unexpected(groups.error());
-        std::vector<ContentId> out;
+        auto out = packs_->list(shelf);
         for (const auto& [group, _] : *groups) {
             const auto names = xfs::list(root_.get(), top + "/" + group);
             if (!names) return std::unexpected(names.error());
             for (const auto& [name, unused] : *names)
                 if (const auto id = ContentId::parse("sha256:" + group + name)) out.push_back(*id);
         }
+        std::ranges::sort(out);
+        out.erase(std::ranges::unique(out).begin(), out.end());
         return out;
     }
 
     Result<void> remove(Shelf shelf, const ContentId& id) override {
         const auto removed = remove_name(root_.get(), path_of(shelf, id));
         if (!removed && removed.error().cause != Cause::not_found) return removed;
+        packs_->forget(shelf, id);
         return {};
     }
+
+    void distrust(Shelf shelf, const ContentId& id) override { packs_->forget(shelf, id); }
+    Result<void> settle() override { return packs_->settle(); }
+    Result<void> compact() override { return packs_->compact(); }
+    Result<Packing> packing() override { return packs_->packing(); }
 
     Result<std::optional<std::string>> read(std::string_view name) override {
         const std::lock_guard guard {values_};
@@ -111,6 +151,14 @@ public:
     }
 
     Result<void> write(std::string_view name, std::string_view value) override {
+        // A value may name what is still being written.
+        if (auto settled = packs_->settle(); !settled) return settled;
+        return replace(name, value, true);
+    }
+
+    Result<void> note(std::string_view name, std::string_view value) override { return replace(name, value, false); }
+
+    Result<void> replace(std::string_view name, std::string_view value, bool durable) {
         const std::lock_guard guard {values_};
         const auto slash = name.rfind('/');
         if (slash != name.npos) {
@@ -119,7 +167,7 @@ public:
         }
         const auto beside = std::string{name} + std::string{kNew};
         const auto text   = std::format("{}\n{}", value.size(), value);
-        if (auto written = write_text(root_.get(), beside, text, true); !written) return written;
+        if (auto written = write_text(root_.get(), beside, text, durable); !written) return written;
         return rename_name(root_.get(), beside, root_.get(), name);
     }
 
@@ -166,11 +214,14 @@ public:
     }
 
 private:
-    Result<Stored> write_temporary(const std::string& temporary, Source& source, const Meta& meta) {
+    Result<Stored> write_temporary(const std::string& temporary, std::span<const std::byte> first, Source& source,
+                                   const Meta& meta) {
         auto file = File::open(root_.get(), temporary,
                                kal::fs::open::write | kal::fs::open::create | kal::fs::open::exclusive);
         if (!file) return std::unexpected(file.error());
         ContentHash hash;
+        hash.update(first);
+        if (auto written = file->write(first); !written) return std::unexpected(written.error());
         std::vector<std::byte> piece(1 << 17);
         while (true) {
             const auto n = source.read(piece);
@@ -201,12 +252,14 @@ private:
         return rename_name(root_.get(), temporary, root_.get(), path);
     }
 
-    Directory  root_;
-    File       lock_;      // held for as long as the store is open
-    std::mutex values_;
+    Directory              root_;
+    File                   lock_;      // held for as long as the store is open
+    std::unique_ptr<Packs> packs_;
+    std::mutex             values_;
 };
 
-Result<void> check_format(kal_dir at) {
+// Which format the store says it is of.
+Result<std::uint32_t> format_of(kal_dir at) {
     const auto written = read_text(at, "format");
     if (!written) return std::unexpected(written.error());
     std::uint32_t version = 0;
@@ -218,7 +271,13 @@ Result<void> check_format(kal_dir at) {
     if (version > kStoreFormat)
         return fail(Cause::newer, std::format("the store is of format {}, and this luban xfs reads up to {}: upgrade "
                                               "luban xfs to open it", version, kStoreFormat));
-    return {};
+    return version;
+}
+
+Result<void> say_format(kal_dir at) {
+    const auto text = std::format("{}{}\n", kMagic, kStoreFormat);
+    if (auto written = write_text(at, "format.new", text, true); !written) return written;
+    return rename_name(at, "format.new", at, "format");
 }
 
 Result<bool> has_format(kal_dir at) {
@@ -241,8 +300,11 @@ Result<std::shared_ptr<Storage>> directory_storage(kal_dir at) {
     const auto made = has_format(root->get());
     if (!made) return std::unexpected(made.error());
     // A later format is said before anything in it is touched.
+    std::uint32_t format = 0;
     if (*made) {
-        if (auto known = check_format(root->get()); !known) return std::unexpected(known.error());
+        const auto known = format_of(root->get());
+        if (!known) return std::unexpected(known.error());
+        format = *known;
     }
     if (!volume_has(root->get(), kal::fs::locks))
         return fail(Cause::unsupported, "the volume cannot keep a second writer out of a store: put it on one that "
@@ -260,14 +322,13 @@ Result<std::shared_ptr<Storage>> directory_storage(kal_dir at) {
             return std::unexpected(there.error());
     }
     if (auto there = make_directories(root->get(), "tmp"); !there) return std::unexpected(there.error());
-    if (!*made) {
-        const auto text = std::format("{}{}\n", kMagic, kStoreFormat);
-        if (auto written = write_text(root->get(), "format.new", text, true); !written)
-            return std::unexpected(written.error());
-        if (auto named = rename_name(root->get(), "format.new", root->get(), "format"); !named)
-            return std::unexpected(named.error());
+    auto packs = Packs::load(root->get());
+    if (!packs) return std::unexpected(packs.error());
+    // Said before anything of this format is written, so that what does not know it says so.
+    if (format != kStoreFormat) {
+        if (auto said = say_format(root->get()); !said) return std::unexpected(said.error());
     }
-    return std::make_shared<Disk>(std::move(*root), std::move(*lock));
+    return std::make_shared<Disk>(std::move(*root), std::move(*lock), std::move(*packs));
 }
 
 }  // namespace luban::xfs

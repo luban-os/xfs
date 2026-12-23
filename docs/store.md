@@ -4,11 +4,12 @@
 
 | Path | What it holds |
 |---|---|
-| `format` | `luban-xfs-store 1` and a line's end. A higher number is refused, and the message says to upgrade |
+| `format` | `luban-xfs-store 2` and a line's end. A higher number is refused, and the message says to upgrade |
 | `lock` | locked for as long as the store is open: one writer at a time |
-| `objects/sha256/<2>/<62>` | contents, each once, under the SHA-256 of its bytes |
-| `trees/sha256/<2>/<62>` | directories, as below |
-| `versions/sha256/<2>/<62>` | versions, as below |
+| `packs/<closed>-<random>.pack` | the objects of at most 64 KiB, many to a file, as below |
+| `objects/sha256/<2>/<62>` | contents of more than 64 KiB, under the SHA-256 of their bytes |
+| `trees/sha256/<2>/<62>` | directories of more than 64 KiB, as below |
+| `versions/sha256/<2>/<62>` | versions of more than 64 KiB, as below |
 | `scopes/<scope>/<branch>` | the version a branch holds |
 | `recorded/<scope>` | the version of the last record |
 | `before/<scope>` | what a directory held before a version was written into it |
@@ -19,7 +20,8 @@
 | `frozen/<tree>/` | a version laid out to be read. It may be removed and is made again |
 | `tmp/` | what is being written. It is emptied when the store is opened |
 
-A store is made in an empty directory; a directory that holds something else is refused.
+A store is made in an empty directory; a directory that holds something else is refused. A store of format 1,
+which has no packs, is opened as it is and said to be of format 2 before anything is added.
 
 `<scope>`, `<branch>` and `<name>` are written with `a`-`z`, `0`-`9`, `-` and `_` as they are and every other
 byte as `%xx`, so that two names differ on a volume that ignores case.
@@ -28,11 +30,44 @@ The files under `scopes`, `recorded`, `before`, `kept`, `cache` and `rules` hold
 `<length>` bytes; a version is named by `sha256:<64 hex digits>`. Such a file is written as `<name>.new`,
 flushed and renamed. When `<name>` is absent, a whole `<name>.new` is read in its place.
 
+## Packs
+
+Contents, trees and versions are objects, each kept once and called by the SHA-256 of its bytes. A pack is
+
+```
+luban-xfs-pack 1
+<the bytes of each object, one after another>
+<shelf> sha256:<64 hex digits> <offset> <length>        (one line for each object)
+luban-xfs-pack-end <offset of those lines, 20 digits> sha256:<64 hex digits of those lines>
+```
+
+with `<shelf>` `o` for contents, `t` for a tree and `v` for a version. What one operation adds is appended to a
+file in `tmp/`; its lines and its end are written, it is flushed once and renamed into `packs/`. A pack that
+holds 64 MiB of objects is closed in the same way and another begun. When a store is opened the ends of all
+packs are read; of two copies of an object, the one in the later pack is read.
+
+A file in `packs/` whose end does not agree with its lines is not whole and holds nothing; collecting removes
+it. A pack whose first line states a higher number is refused like a store of a later format.
+
+Collecting writes anew, into new packs, what is still wanted of each pack of which less than half of the
+bytes are wanted, and removes the old one once the new one is on the disk. A pack that is being read stays.
+
 ## The order of writing
 
-Contents, then trees, then the version, and the name that holds it last. Each file is flushed before anything
-names it. A name moves only from the value its writer states. What is added holds off collecting until it is
-named. An end at any step leaves every name at a whole version; what nothing names is removed by collecting.
+Contents, then trees, then the version, and the name that holds it last. What an operation adds is on the disk
+before anything names it: a pack or a larger object is flushed, then a name is written and flushed. A name
+moves only from the value its writer states. What is added holds off collecting until it is named. An end at
+any step leaves every name at a whole version; what nothing names is removed by collecting.
+
+`cache/` and `index` are not flushed: they only save reading.
+
+## What is not flushed
+
+The files of a working directory that is a copy, and of a laid out version, are not flushed: they are made
+from what the store holds. After a loss of power a working directory made shortly before may hold files that
+are short or empty, which a commit would record as changes; discarding it and deriving again restores them.
+A laid out version made before the store was opened is checked against the version before it is used again,
+and what is short or missing is laid again.
 
 openkal has no flush of a directory: that a new name outlasts a loss of power is the volume's part.
 

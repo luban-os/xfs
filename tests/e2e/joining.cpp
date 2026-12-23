@@ -281,12 +281,16 @@ E2E Xfs__CollectingLeavesWhatIsNeededAndSaysWhatIsUsed{"Xfs.CollectingLeavesWhat
     expect(!few.version(one.id).has_value() && few.version(two.id).has_value());
     expect(must(run.changes()).changes.empty());
 
-    // What cannot be read stops the collecting before anything goes.
+    // What cannot be read stops the collecting before anything goes: here every tree is spoilt.
     must(w.scope.release("release"));
-    const auto digest = third.tree.text().substr(7);
-    const auto tree_at = std::format("trees/sha256/{}/{}", digest.substr(0, 2), digest.substr(2));
     const auto count = must(w.store.usage()).contents.count;
-    remove(w.store_at.get(), tree_at);
+    const auto packs = open(w.store_at.get(), "packs");
+    for (const auto& [pack, _] : names(packs.get())) {
+        auto bytes = read(packs.get(), pack);
+        for (auto at = bytes.find("luban-xfs-tree 1"); at != std::string::npos; at = bytes.find("luban-xfs-tree 1", at + 1))
+            bytes[at] = 'L';
+        write(packs.get(), pack, bytes);
+    }
     expect(!w.store.collect().has_value());
     expect(eq(must(w.store.usage()).contents.count, count));
 }};
@@ -305,6 +309,17 @@ E2E Xfs__AVersionIsLaidOutToBeReadOnly{"Xfs.AVersionIsLaidOutToBeReadOnly", tag{
     expect(eq(node(frozen.get(), "a").modified, std::int64_t{1'000'000'000}));
     expect(eq(node(frozen.get(), "d/b").modified, std::int64_t{2'000'000'000}));
     if (volume_has(frozen.get(), kal::fs::read_only)) expect(!try_write(frozen.get(), "a", "written through"));
+    // Laid out before the store was opened, it may have been cut short by a loss of power: it is made whole.
+    w.store = must(xfs::Store::with(xfs::memory_storage(), w.project.get()));    // both let the first one go
+    w.scope = must(w.store.scope("p"));
+    w.store = must(xfs::Store::open(w.store_at.get()));
+    w.scope = must(w.store.scope("p"));
+    {
+        const auto laid = std::format("frozen/{}", version.tree.text().substr(7));
+        write(w.store_at.get(), laid + "/c", "ot");
+        remove(w.store_at.get(), laid + "/d");
+    }
+    expect(shape(must(w.scope.freeze(version)).get()) == shape(at));
     // Asked for again, it is the same one; removed, it is made again.
     static_cast<void>(must(w.scope.freeze(version)));
     remove(w.store_at.get(), "frozen");

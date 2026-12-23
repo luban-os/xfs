@@ -65,6 +65,10 @@ public:
     static Result<File> open(kal_dir base, std::string_view path, kal::fs::open_flags flags);
     Result<std::size_t> read(std::span<std::byte> into) override;
     Result<void> write(std::span<const std::byte> bytes);
+    // At a place of the file, which leaves where the two above are: several threads may read at once.
+    Result<std::size_t> read_at(std::span<std::byte> into, std::uint64_t offset) const;
+    Result<void> write_at(std::span<const std::byte> bytes, std::uint64_t offset);
+    Result<void> truncate(std::uint64_t length);
     Result<void> flush();
     Result<void> set_modified(std::int64_t ns);
     Result<Info> info() const;
@@ -236,6 +240,25 @@ Result<void> File::write(std::span<const std::byte> bytes) {
 }
 
 Result<void> File::flush() { return done(kal_stream_flush(kal::fs::stream_of(file_)), "flushing", path_); }
+
+Result<std::size_t> File::read_at(std::span<std::byte> into, std::uint64_t offset) const {
+    const auto n = kal_fs_read_at(file_, into.data(), into.size(), offset);
+    if (n < 0) return fail_of(static_cast<int>(-n), "reading", path_);
+    return static_cast<std::size_t>(n);
+}
+
+Result<void> File::write_at(std::span<const std::byte> bytes, std::uint64_t offset) {
+    while (!bytes.empty()) {
+        const auto n = kal_fs_write_at(file_, bytes.data(), bytes.size(), offset);
+        if (n < 0) return fail_of(static_cast<int>(-n), "writing", path_);
+        if (n == 0) return fail_of(kal_err_no_space, "writing", path_);
+        bytes = bytes.subspan(static_cast<std::size_t>(n));
+        offset += static_cast<std::uint64_t>(n);
+    }
+    return {};
+}
+
+Result<void> File::truncate(std::uint64_t length) { return done(kal_fs_truncate(file_, length), "cutting", path_); }
 
 Result<void> File::set_modified(std::int64_t ns) {
     return done(kal_fs_set_modified(file_, static_cast<kal_u64>(ns)), "setting the time of", path_);

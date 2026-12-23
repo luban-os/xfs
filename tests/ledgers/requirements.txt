@@ -85,3 +85,7 @@ XFS-SERVE-MANY
 # of a directory that never changes every answer may be kept for good, also that a name is absent;
 # otherwise a change beneath is seen at the next lookup
 XFS-SERVE-UNCHANGING
+
+# small objects are kept many to a file, waited for once; a file not wholly written holds nothing, and one
+# little of which is wanted is written anew, never while it is read
+XFS-STORE-PACKS

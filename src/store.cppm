@@ -27,6 +27,7 @@ struct Amount {
 
 struct Usage {
     Amount contents, trees, versions;    // what the histories hold, each thing once
+    Amount packs;     // the files that hold many of those, with what in them is no longer wanted
     Amount frozen;                       // files of the laid out versions (second names counted again)
     std::vector<std::pair<std::string, Amount>> working;    // by scope/branch
 };
@@ -240,8 +241,9 @@ Result<Recorded> Scope::record(kal_dir from, std::string label) {
     const std::shared_lock adding {place_.history->adding()};
     History& history = *place_.history;
     const auto cache_name = "cache/" + name_;
-    const auto cached = history.storage().read(cache_name);
-    if (!cached) return std::unexpected(cached.error());
+    // Only a saving: one that cannot be read is made again.
+    const auto kept = history.storage().read(cache_name);
+    const std::string cached = kept && *kept ? **kept : std::string{};
     const Patterns skip {rules_.skip, !volume_has(from, kal::fs::case_sensitive)};
     const Patterns carry {rules_.carry, !volume_has(from, kal::fs::case_sensitive)};
     const Patterns only {rules_.only, false, true};
@@ -252,7 +254,7 @@ Result<Recorded> Scope::record(kal_dir from, std::string label) {
             return Take::record;
         return Take::ignore;
     };
-    auto taken = snapshot(history, from, choose, decode_cache(cached->value_or("")));
+    auto taken = snapshot(history, from, choose, decode_cache(cached));
     if (!taken) return std::unexpected(taken.error());
     const auto tree = history.put_listing(taken->listing);
     if (!tree) return std::unexpected(tree.error());
@@ -271,9 +273,10 @@ Result<Recorded> Scope::record(kal_dir from, std::string label) {
         if (auto moved = history.move(ref, *last, made->id); !moved) return std::unexpected(moved.error());
         version = std::move(*made);
     }
+    if (auto settled = history.storage().settle(); !settled) return std::unexpected(settled.error());
     const auto next = encode_cache(taken->cache);
-    if (next != cached->value_or("")) {
-        if (auto saved = history.storage().write(cache_name, next); !saved) return std::unexpected(saved.error());
+    if (next != cached) {
+        if (auto saved = history.storage().note(cache_name, next); !saved) return std::unexpected(saved.error());
     }
     return Recorded{std::move(*version), std::move(taken->notes)};
 }
@@ -311,6 +314,7 @@ Result<Merged> Scope::merge(const Version& base, const Version& ours, const Vers
     if (!merged) return std::unexpected(merged.error());
     auto version = place_.history->put_version(merged->tree, {ours.id, theirs.id}, std::move(label));
     if (!version) return std::unexpected(version.error());
+    if (auto settled = place_.history->storage().settle(); !settled) return std::unexpected(settled.error());
     return Merged{std::move(*version), std::move(merged->conflicts)};
 }
 
@@ -432,12 +436,20 @@ Result<Collected> Store::collect() {
     place_.history->forget();
     const auto marks = marks_of(place_);
     if (!marks) return std::unexpected(marks.error());
+    // What is wanted and missing is damage, and damage is said before anything goes.
+    for (const auto& id : marks->contents) {
+        const auto there = place_.history->storage().size(Shelf::contents, id);
+        if (!there) return std::unexpected(there.error());
+        if (!*there) return fail(Cause::damaged, "the store lacks " + id.text() + ": nothing was removed");
+    }
     const kal_dir area = place_.area->get();
     const auto frozen = look(area, "frozen");
     if (!frozen) return std::unexpected(frozen.error());
     if (frozen->node == Node::directory) {
         // Laid out versions are made again when asked for, and their second names hold the contents.
         if (auto cleared = remove_all(area, "frozen"); !cleared) return std::unexpected(cleared.error());
+        const std::lock_guard one {place_.history->laying_out()};
+        place_.history->laid().clear();
     }
     Storage& storage = place_.history->storage();
     Collected out;
@@ -450,6 +462,7 @@ Result<Collected> Store::collect() {
         *amount = *gone;
         place_.history->forget();
     }
+    if (auto compacted = storage.compact(); !compacted) return std::unexpected(compacted.error());
     return out;
 }
 
@@ -463,6 +476,9 @@ Result<Usage> Store::usage() {
         if (!one) return std::unexpected(one.error());
         *amount = *one;
     }
+    const auto packing = storage.packing();
+    if (!packing) return std::unexpected(packing.error());
+    out.packs = {packing->files, packing->bytes};
     const kal_dir area = place_.area->get();
     const auto frozen = files_beneath(area, "frozen");
     if (!frozen) return std::unexpected(frozen.error());

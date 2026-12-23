@@ -199,7 +199,8 @@ struct Placed {
     std::vector<std::string> unplaced;
 };
 
-// A file of a version written into a directory, or given a second name there.
+// A file of a version written into a directory, or given a second name there. It is not waited for: what
+// is laid out can be laid again from what the store holds.
 Result<std::optional<Cached>> place_file(History& history, kal_dir into, const std::string& path, const Entry& entry,
                                          bool linked) {
     if (linked) {
@@ -224,8 +225,6 @@ Result<std::optional<Cached>> place_file(History& history, kal_dir into, const s
     if (entry.executable && volume_has(into, kal::fs::executable)) {
         if (auto marked = set_executable(into, path, true); !marked) return std::unexpected(marked.error());
     }
-    // Before a state says it is there.
-    if (auto flushed = file->flush(); !flushed) return std::unexpected(flushed.error());
     const auto info = file->info();
     if (!info) return std::unexpected(info.error());
     return Cached{info->size, info->modified_ns, info->identity, entry.modified_ns, entry.executable, entry.content};
@@ -292,6 +291,31 @@ Result<Placed> lay_out(History& history, const Listing& listing, kal_dir into,
     return out;
 }
 
+// A tree laid out before the store was last opened was never waited for: what a loss of power cut short or
+// lost is laid again.
+Result<void> make_whole(History& history, const Listing& listing, kal_dir into) {
+    for (const auto& [path, entry] : listing) {
+        const auto info = look(into, path);
+        if (!info) return std::unexpected(info.error());
+        const auto node = entry.kind == Kind::directory ? Node::directory
+                        : entry.kind == Kind::link      ? Node::link
+                                                        : Node::file;
+        if (info->node == node && (node != Node::file || info->size == entry.size)) continue;
+        if (info->node != Node::absent)
+            if (auto removed = remove_all(into, path); !removed) return removed;
+        if (entry.kind == Kind::directory) {
+            if (auto made = make_directory(into, path); !made) return made;
+        } else if (entry.kind == Kind::link) {
+            const auto target = history.content_bytes(entry.content);
+            if (!target) return std::unexpected(target.error());
+            if (auto made = make_link(into, path, *target); !made) return made;
+        } else if (auto placed = place_file(history, into, path, entry, false); !placed) {
+            return std::unexpected(placed.error());
+        }
+    }
+    return {};
+}
+
 // The carried names of a directory, copied into another. They go past the store: it never holds them.
 Result<void> carry_over(kal_dir from, kal_dir into, const View& view, Cache& index) {
     const Classify choose = [&](std::string_view path, Node node) {
@@ -336,7 +360,6 @@ Result<void> carry_over(kal_dir from, kal_dir into, const View& view, Cache& ind
             if (info.executable && volume_has(into, kal::fs::executable)) {
                 if (auto marked = set_executable(into, path, true); !marked) return marked;
             }
-            if (auto flushed = target->flush(); !flushed) return flushed;
             const auto written = target->info();
             if (!written) return std::unexpected(written.error());
             index.insert_or_assign(path, Cached{written->size, written->modified_ns, written->identity,
@@ -599,7 +622,7 @@ Result<WorkingDirectory> WorkingDirectory::derive(const Place& place, const Orig
             return std::unexpected(carried.error());
     }
     state->lists.unplaced = std::move(placed->unplaced);
-    if (auto written = write_text(area, at + "/index", encode_cache(placed->index), true); !written)
+    if (auto written = write_text(area, at + "/index", encode_cache(placed->index), false); !written)
         return std::unexpected(written.error());
     // The branch before the word that all is ready: an end between the two is a derivation not finished,
     // which the next one makes again.
@@ -687,6 +710,8 @@ Result<Committed> WorkingDirectory::commit(std::string label) {
         if (!tree) return std::unexpected(tree.error());
         auto version = history.put_version(*tree, {state_->base.id}, std::move(label));
         if (!version) return std::unexpected(version.error());
+        // The state names the version before the branch does.
+        if (auto settled = history.storage().settle(); !settled) return std::unexpected(settled.error());
         if (auto saved = state_->save(version->id); !saved) return std::unexpected(saved.error());
         if (auto moved = history.move(ref, state_->base.id, version->id); !moved) return std::unexpected(moved.error());
         state_->base = *version;
@@ -771,6 +796,15 @@ Result<Directory> freeze(const Place& place, const Version& version) {
                                                         placed->unplaced.front()));
         // Whole or not there.
         if (auto named = rename_name(area, making, area, at); !named) return std::unexpected(named.error());
+        place.history->laid().insert(at);
+    } else if (!place.history->laid().contains(at)) {
+        const auto listing = place.history->listing(version.tree);
+        if (!listing) return std::unexpected(listing.error());
+        const auto held = open_directory(area, at);
+        if (!held) return std::unexpected(held.error());
+        if (auto whole = make_whole(*place.history, *listing, held->get()); !whole)
+            return std::unexpected(whole.error());
+        place.history->laid().insert(at);
     }
     auto frozen = open_directory(area, at);
     if (!frozen || !volume_has(frozen->get(), kal::fs::attenuate)) return frozen;

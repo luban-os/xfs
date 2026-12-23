@@ -63,6 +63,8 @@ public:
     // keeps it; what removes holds it alone, so that nothing put and not yet named is taken for unused.
     std::shared_mutex& adding() { return adding_; }
     std::mutex&        laying_out() { return laying_out_; }    // one laid out version is made at a time
+    // The laid out versions known to be whole since the store was opened; under laying_out().
+    std::set<std::string>& laid() { return laid_; }
 
 private:
     std::shared_ptr<Storage>                         storage_;
@@ -71,6 +73,7 @@ private:
     std::mutex                                       moving_;
     std::shared_mutex                                adding_;
     std::mutex                                       laying_out_;
+    std::set<std::string>                            laid_;
 };
 
 }  // namespace luban::xfs
@@ -131,18 +134,23 @@ std::optional<Version> decode_version(std::string_view bytes) {
 // Passes the bytes on and, at their end, says when they are not what was asked for.
 class Checked final : public Source {
 public:
-    Checked(std::unique_ptr<Source> from, ContentId id) : from_(std::move(from)), id_(std::move(id)) {}
+    Checked(std::unique_ptr<Source> from, Storage& storage, Shelf shelf, ContentId id)
+        : from_(std::move(from)), storage_(storage), shelf_(shelf), id_(std::move(id)) {}
     Result<std::size_t> read(std::span<std::byte> into) override {
         auto n = from_->read(into);
         if (!n) return n;
         hash_.update(into.first(*n));
-        if (*n == 0 && !into.empty() && hash_.finish() != id_)
+        if (*n == 0 && !into.empty() && hash_.finish() != id_) {
+            storage_.distrust(shelf_, id_);
             return fail(Cause::damaged, "the store does not hold what was written as " + id_.text());
+        }
         return n;
     }
 
 private:
     std::unique_ptr<Source> from_;
+    Storage&                storage_;
+    Shelf                   shelf_;
     ContentId               id_;
     ContentHash             hash_;
 };
@@ -167,7 +175,7 @@ Error unread(const ContentId& id, const Error& why) {
 Result<std::string> record_of(Storage& storage, Shelf shelf, const ContentId& id) {
     auto source = storage.get(shelf, id);
     if (!source) return std::unexpected(unread(id, source.error()));
-    Checked checked {std::move(*source), id};
+    Checked checked {std::move(*source), storage, shelf, id};
     return all_of(checked);
 }
 
@@ -303,7 +311,7 @@ Result<Version> History::put_version(const ContentId& tree, std::vector<ContentI
 Result<std::unique_ptr<Source>> History::content(const ContentId& id) {
     auto source = storage_->get(Shelf::contents, id);
     if (!source) return std::unexpected(unread(id, source.error()));
-    return std::make_unique<Checked>(std::move(*source), id);
+    return std::make_unique<Checked>(std::move(*source), *storage_, Shelf::contents, id);
 }
 
 Result<std::string> History::content_bytes(const ContentId& id) {
@@ -333,6 +341,7 @@ Result<void> History::move(std::string_view name, const std::optional<ContentId>
     const auto there = storage_->size(Shelf::versions, *to);
     if (!there) return std::unexpected(there.error());
     if (!*there) return fail(Cause::not_found, "no such version: " + to->text());
+    if (auto settled = storage_->settle(); !settled) return settled;
     return storage_->write(name, to->text());
 }
 
