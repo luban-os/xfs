@@ -423,7 +423,7 @@ std::string random_name() {
 std::int64_t now_ns() { return static_cast<std::int64_t>(kal_time_wall()); }
 
 Result<void> in_parallel(std::size_t count, const std::function<Result<void>(std::size_t)>& body) {
-    const auto threads = std::min<std::size_t>({count, 16, std::max(4u, std::thread::hardware_concurrency())});
+    const auto threads = std::min<std::size_t>(count, 64);    // most of them wait for the volume, not for a processor
     std::atomic<std::size_t> next {0};
     std::atomic<bool> stop {false};
     std::mutex lock;
