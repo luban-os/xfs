@@ -516,10 +516,10 @@ struct Hides {
                     for (const auto& [word, mark] : words(contents)) out = replaced(std::move(out), word, mark);
                     return out;
                 },
-                .take_back = [](std::string_view, std::string_view contents, std::string_view from) {
+                .take_back = [](std::string_view, std::string_view contents, std::string_view given, std::string_view from) {
                     std::string out {contents};
-                    // By other words than the one that hid them: what the mark says is part of the word.
-                    for (const auto& [word, mark] : words(from)) out = replaced(std::move(out), mark, word);
+                    for (const auto& [word, mark] : words(from))
+                        if (given.contains(mark)) out = replaced(std::move(out), mark, word);
                     return out;
                 }};
     }
@@ -580,6 +580,15 @@ E2E Xfs__ABranchIsGivenOtherContents{"Xfs.ABranchIsGivenOtherContents", tag{"der
         work = must(scope.working("agent"));
         expect(must(work.changes()).changes.empty());
         expect(said(must(work.changes(version)).changes) == Lines{"changed .env", "added copy"});
+        // Whatever is given from now on, what was given is taken back by what it was.
+        auto now = hides.filter();
+        now.named = [](std::string_view) { return false; };
+        now.give  = [](std::string_view, std::string_view) { return std::nullopt; };
+        work  = xfs::WorkingDirectory{};
+        scope = must(w.store.scope("project", {}, now));
+        work  = must(scope.working("agent"));
+        expect(must(work.changes()).changes.empty() && said(must(work.changes(version)).changes) == Lines{"changed .env", "added copy"});
+        scope = must(w.store.scope("project", {}, hides.filter()));
         // A file taken away and put back as it was given is still the one it was.
         remove(work.directory(), ".env");
         write(work.directory(), ".env", "A=<mark one>\nB=3\n");
