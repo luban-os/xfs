@@ -8,7 +8,7 @@ license     = "Apache-2.0"
 repo        = "https://github.com/luban-os/xfs"
 
 [workspace]
-members = []
+members = ["modules/serve"]
 
 [workspace.package]
 mcpp = ">=2026.12.13.1"
@@ -45,3 +45,4 @@ mcpplibs.openkal-windows = ">=0.24.1, <0.25.0"
 mcpplibs.mtest = "0.11.6"
 # What the test programs share (tests/support).
 luban.xfs-test-support = { path = "tests/support" }
+luban.xfs-serve = { path = "modules/serve" }

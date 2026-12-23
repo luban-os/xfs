@@ -71,3 +71,17 @@ XFS-COLLECT
 
 # a version can be laid out as a directory that is only read
 XFS-FROZEN
+
+# a directory answered to as the FUSE protocol asks: what is read and written through requests is what
+# the directory holds, from several threads at once
+XFS-SERVE
+
+# nothing outside the directory served is reached, whatever is sent
+XFS-SERVE-BOUNDS
+
+# a hundred thousand files are opened one after another with a bounded number held open
+XFS-SERVE-MANY
+
+# of a directory that never changes every answer may be kept for good, also that a name is absent;
+# otherwise a change beneath is seen at the next lookup
+XFS-SERVE-UNCHANGING
