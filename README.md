@@ -23,7 +23,7 @@ scope->write_back(done->version, project_directory, first->version);
 | `luban.xfs-serve` (`modules/serve`) | answers FUSE requests about a directory, as bytes |
 
 Every failure is a `std::expected` that says what happened and where. The format of the store is in
-[docs/store.md](docs/store.md).
+[docs/store.md](docs/store.md), measured costs in [docs/measurements.md](docs/measurements.md).
 
 ## What it is not
 
