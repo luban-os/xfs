@@ -21,11 +21,13 @@ struct WriteBack {
     Version     expected;
     Rules       rules;
     std::string before_name;    // the branch that keeps what directories held
+    Cache       known {};       // what is known of the directory's files: a saving
 };
 
-// Writes `target` into `to`. Fails, and changes nothing, when a path differs both from `expected` and
-// from `target`; the error names the version what is there was recorded as. A writing that ended half
-// way is finished by asking again.
+// Writes into `to` what differs between `expected` and `target`; what is the same in both stays as it is
+// there, whoever changed it. Fails, and changes nothing, when a path that differs is neither as `expected`
+// has it nor as `target` does; the error names the version what is there was recorded as. A writing that
+// ended half way is finished by asking again.
 Result<WrittenBack> write_back(History& history, kal_dir to, const WriteBack& what);
 
 }  // namespace luban::xfs
@@ -251,7 +253,7 @@ Result<WrittenBack> write_back(History& history, kal_dir to, const WriteBack& wh
         if (path.starts_with(kStaging)) return Take::present;
         return ours(path, node == Node::directory) ? Take::record : Take::ignore;
     };
-    auto now = snapshot(history, to, choose, {});
+    auto now = snapshot(history, to, choose, what.known);
     if (!now) return std::unexpected(now.error());
     auto expected = history.listing(what.expected.tree);
     auto target = history.listing(what.target.tree);
@@ -274,14 +276,27 @@ Result<WrittenBack> write_back(History& history, kal_dir to, const WriteBack& wh
     if (auto kept = history.move(what.before_name, *last, before->id); !kept) return std::unexpected(kept.error());
     out.before = std::move(*before);
 
+    const auto moved = [&](const std::string& path) {
+        return fail(Cause::moved, std::format("{} is not as expected: the directory changed; nothing was written. "
+                                              "What it holds is recorded as {}: merge with that",
+                                              path, out.before.id.text()));
+    };
     std::set<std::string> paths;
-    for (const auto* side : {&now->listing, &*expected})
+    for (const auto* side : {&now->listing, &*expected, &*target})
         for (const auto& [path, _] : *side) paths.insert(path);
-    for (const auto& path : paths)
-        if (!holds(now->listing, *expected, path) && !holds(now->listing, *target, path))
-            return fail(Cause::moved, std::format("{} is not as expected: the directory changed; nothing was written. "
-                                                  "What it holds is recorded as {}: merge with that",
-                                                  path, out.before.id.text()));
+    for (const auto& path : paths) {
+        if (holds(now->listing, *expected, path) || holds(now->listing, *target, path)) continue;
+        if (!holds(*expected, *target, path)) return moved(path);
+        if (const auto at = now->listing.find(path); at != now->listing.end()) target->insert_or_assign(path, at->second);
+        else target->erase(path);
+    }
+    // What somebody took away meanwhile may have been above what is to be written, and what they made beneath
+    // what is to go.
+    for (const auto& [path, _] : *target)
+        if (const auto slash = path.rfind('/'); slash != path.npos) {
+            const auto above = target->find(path.substr(0, slash));
+            if (above == target->end() || above->second.kind != Kind::directory) return moved(path.substr(0, slash));
+        }
     const auto p = plan(now->listing, *expected, *target);
     for (const auto& path : p.place) {
         const auto there = look(to, path);

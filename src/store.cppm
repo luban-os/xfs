@@ -46,9 +46,11 @@ public:
     // names of the rules are copied from. `way`: how it is made, where that matters to the caller.
     Result<WorkingDirectory> derive(const Version& version, std::string_view branch, const Hidden& hidden = {},
                                     std::optional<kal_dir> carry_from = std::nullopt, std::optional<Way> way = {});
-    Result<WorkingDirectory> working(std::string_view branch);
+    // The one a branch has. `held`: its directory, from whoever still has it in use (WorkingDirectory::open).
+    Result<WorkingDirectory> working(std::string_view branch, Directory held = {});
     Result<std::vector<Change>> compare(const Version& before, const Version& after);
-    Result<Merged> merge(const Version& base, const Version& ours, const Version& theirs, std::string label);
+    Result<Merged> merge(const Version& base, const Version& ours, const Version& theirs, std::string label,
+                         const Settled& settled = {});
     Result<WrittenBack> write_back(const Version& version, kal_dir to, const Version& expected);
     Result<Directory> freeze(const Version& version);
 
@@ -70,6 +72,7 @@ private:
     std::string name_;    // encoded
     Rules       rules_;
     std::string under(std::string_view kind, std::string_view name) const;
+    Cache       known() const;    // of the last record()
 };
 
 class Store {
@@ -168,7 +171,7 @@ Result<Marks> marks_of(const Place& place) {
             std::size_t keep = 0;
             const auto rule = history.storage().read("rules/" + scope);
             if (!rule) return std::unexpected(rule.error());
-            if (*rule && root == "scopes")
+            if (*rule && root != "kept")
                 std::from_chars((*rule)->data(), (*rule)->data() + (*rule)->size(), keep);
             if (auto marked = mark(history, **head, keep, marks, nearest[keep]); !marked)
                 return std::unexpected(marked.error());
@@ -265,6 +268,12 @@ std::string Scope::under(std::string_view kind, std::string_view name) const {
     return std::format("{}/{}/{}", kind, name_, encode_name(name));
 }
 
+// Only a saving: one that cannot be read is made again.
+Cache Scope::known() const {
+    const auto kept = place_.history->storage().read("cache/" + name_);
+    return kept && *kept ? decode_cache(**kept) : Cache{};
+}
+
 Result<Recorded> Scope::record(kal_dir from, std::string label) {
     const std::shared_lock adding {place_.history->adding()};
     History& history = *place_.history;
@@ -317,10 +326,10 @@ Result<WorkingDirectory> Scope::derive(const Version& version, std::string_view 
     return WorkingDirectory::derive(place_, {name_, *name, version, rules_, hidden, carry_from, way});
 }
 
-Result<WorkingDirectory> Scope::working(std::string_view branch) {
+Result<WorkingDirectory> Scope::working(std::string_view branch, Directory held) {
     const auto name = encoded(branch);
     if (!name) return std::unexpected(name.error());
-    return WorkingDirectory::open(place_, name_, *name);
+    return WorkingDirectory::open(place_, name_, *name, std::move(held));
 }
 
 Result<std::vector<Change>> Scope::compare(const Version& before, const Version& after) {
@@ -336,9 +345,10 @@ Result<std::vector<Change>> Scope::compare(const Version& before, const Version&
     return std::move(*changes);
 }
 
-Result<Merged> Scope::merge(const Version& base, const Version& ours, const Version& theirs, std::string label) {
+Result<Merged> Scope::merge(const Version& base, const Version& ours, const Version& theirs, std::string label,
+                            const Settled& settled) {
     const std::shared_lock adding {place_.history->adding()};
-    auto merged = merge_trees(*place_.history, base.tree, ours.tree, theirs.tree);
+    auto merged = merge_trees(*place_.history, base.tree, ours.tree, theirs.tree, settled);
     if (!merged) return std::unexpected(merged.error());
     auto version = place_.history->put_version(merged->tree, {ours.id, theirs.id}, std::move(label));
     if (!version) return std::unexpected(version.error());
@@ -348,7 +358,7 @@ Result<Merged> Scope::merge(const Version& base, const Version& ours, const Vers
 
 Result<WrittenBack> Scope::write_back(const Version& version, kal_dir to, const Version& expected) {
     const std::shared_lock adding {place_.history->adding()};
-    return xfs::write_back(*place_.history, to, {version, expected, rules_, "before/" + name_});
+    return xfs::write_back(*place_.history, to, {version, expected, rules_, "before/" + name_, known()});
 }
 
 Result<Directory> Scope::freeze(const Version& version) {

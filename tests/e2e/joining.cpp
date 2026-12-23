@@ -75,6 +75,73 @@ UTest Xfs__EditsThatDoNotTouchAreBothTaken{"Xfs.EditsThatDoNotTouchAreBothTaken"
     }
 }};
 
+namespace {
+
+// What the lines of a difference make of the text it was taken from; nothing where they do not fit it.
+std::optional<std::string> patched(std::string_view before, std::string_view text) {
+    std::vector<std::string_view> old, lines;
+    const auto split = [](std::string_view all, std::vector<std::string_view>& into) {
+        while (!all.empty()) {
+            const auto end = std::min(all.find('\n'), all.size() - 1) + 1;
+            into.push_back(all.substr(0, end));
+            all.remove_prefix(end);
+        }
+    };
+    split(before, old);
+    split(text, lines);
+    std::string out;
+    std::size_t at = 0;
+    for (std::size_t n = 0; n < lines.size(); ++n) {
+        const auto line = lines[n];
+        if (line.starts_with("@@ -")) {
+            std::size_t from = 0, count = 1;
+            const auto end = std::from_chars(line.data() + 4, line.data() + line.size(), from).ptr;
+            if (*end == ',') std::from_chars(end + 1, line.data() + line.size(), count);
+            if (count != 0) --from;
+            for (; at < from; ++at) out += old.at(at);
+            continue;
+        }
+        if (line.starts_with('\\')) continue;
+        auto what = line.substr(1);
+        if (n + 1 < lines.size() && lines[n + 1].starts_with('\\')) what.remove_suffix(1);
+        if (line[0] == '+') out += what;
+        else if (at >= old.size() || old[at] != what) return std::nullopt;
+        else if (++at; line[0] == ' ') out += what;
+    }
+    for (; at < old.size(); ++at) out += old[at];
+    return out;
+}
+
+}  // namespace
+
+UTest Xfs__ADifferenceIsWrittenAsItIsCommonlyRead{"Xfs.ADifferenceIsWrittenAsItIsCommonlyRead", tag{"merge"}, clause{"XFS-DIFFERENCE"}, [] {
+    const auto text = [](std::string_view a, std::string_view b) { return xfs::difference(a, b).value_or(xfs::Difference{"none"}).text; };
+    expect(eq(text("a\nb\nc\nd\ne\n", "a\nb\nC\nd\ne\n"), std::string{"@@ -1,5 +1,5 @@\n a\n b\n-c\n+C\n d\n e\n"}));
+    expect(eq(text("", "a\nb\n"), std::string{"@@ -0,0 +1,2 @@\n+a\n+b\n"}));
+    expect(eq(text("a\n", ""), std::string{"@@ -1 +0,0 @@\n-a\n"}));
+    expect(eq(text("a", "a\n"), std::string{"@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+a\n"}));
+    expect(!xfs::difference("same\n", "same\n") && !xfs::difference(std::string_view{"\0a", 2}, "a"));
+    for (unsigned seed = 1; seed <= 500; ++seed) {
+        std::mt19937 random {seed};
+        std::string before, after;
+        std::size_t kept = 0, was = 0, is = 0;
+        for (unsigned i = 0, n = random() % 60; i < n; ++i) {
+            const auto line = std::format("{}\n", random() % 9);
+            const auto what = random() % 12;
+            if (what != 1) before += line, ++was;
+            if (what == 2) after += "other " + line, ++is;
+            else if (what != 0) after += line, ++is;
+            if (what > 2) ++kept;
+        }
+        if (random() % 3 == 0 && !after.empty()) after.pop_back();
+        if (before == after) continue;
+        const auto found = xfs::difference(before, after);
+        expect(fatal(found.has_value())) << seed;
+        expect(fatal(patched(before, found->text) == after)) << "seed " << seed << "\n" << found->text;
+        expect(fatal(found->removed <= was && found->added <= is && was - found->removed == is - found->added)) << seed;
+    }
+}};
+
 E2E Xfs__VersionsAreMergedAndNothingIsLost{"Xfs.VersionsAreMergedAndNothingIsLost", tag{"merge"}, clause{"XFS-MERGE"}, [] {
     World w;
     const auto at = w.project.get();
@@ -126,6 +193,39 @@ E2E Xfs__VersionsAreMergedAndNothingIsLost{"Xfs.VersionsAreMergedAndNothingIsLos
     expect(gt(node(result.directory(), "lines").modified, node(one.directory(), "lines").modified));
 }};
 
+// What the caller settles is taken as stated: a side's, or as it lies in a directory of the caller's.
+E2E Xfs__WhatTheCallerSettledIsNotMerged{"Xfs.WhatTheCallerSettledIsNotMerged", tag{"merge"}, clause{"XFS-MERGE-SETTLED"}, [] {
+    World w;
+    const auto at = w.project.get();
+    for (const auto* name : {"state/index", "state/deep/log", "state/deep/theirs", "one", "two", "three", "gone", "plain"}) write(at, name, "base\n");
+    const auto base = w.record("base");
+    auto one = must(w.scope.derive(base, "one"));
+    auto two = must(w.scope.derive(base, "two"));
+    for (const auto& [work, mark] : {std::pair{&one, "mine"}, std::pair{&two, "theirs"}}) {
+        for (const auto* name : {"state/index", "state/deep/log", "state/deep/theirs", "one", "two", "three", "gone"})
+            write(work->directory(), name, std::format("{}\n", mark));
+        write(work->directory(), std::format("state/only-{}", mark), "new\n");
+        write(work->directory(), std::format("only-{}", mark), "new\n");
+    }
+    const auto ours = must(one.commit("one")).version, theirs = must(two.commit("two")).version;
+    expect(eq(must(w.scope.merge(base, ours, theirs, "m")).conflicts.size(), std::size_t{7}));
+
+    const auto made = scratch("made");
+    write(made.get(), "three", "joined elsewhere\n");
+    write(made.get(), "far/below/new", "made\n");
+    const auto merged = must(w.scope.merge(base, ours, theirs, "m",
+                                           {.ours = {"state", "one"}, .theirs = {"two", "state/deep/theirs"},
+                                            .made = {"three", "gone", "far"}, .in = made.get()}));
+    expect(merged.conflicts.empty()) << said(merged.conflicts);
+    const auto got = shape(must(w.scope.derive(merged.version, "result")).directory());
+    const Shape expected {{"far", "d"}, {"far/below", "d"}, {"far/below/new", "f made\n"}, {"one", "f mine\n"},
+                          {"only-mine", "f new\n"}, {"only-theirs", "f new\n"}, {"plain", "f base\n"}, {"state", "d"},
+                          {"state/deep", "d"}, {"state/deep/log", "f mine\n"}, {"state/deep/theirs", "f theirs\n"},
+                          {"state/index", "f mine\n"}, {"state/only-mine", "f new\n"}, {"three", "f joined elsewhere\n"},
+                          {"two", "f theirs\n"}};
+    expect(got == expected) << said(got);
+}};
+
 E2E Xfs__AVersionIsWrittenBackOnlyOverWhatIsExpected{"Xfs.AVersionIsWrittenBackOnlyOverWhatIsExpected", tag{"write-back"},
                                                      clause{"XFS-WRITE-BACK"}, [] {
     World w;
@@ -174,6 +274,41 @@ E2E Xfs__AVersionIsWrittenBackOnlyOverWhatIsExpected{"Xfs.AVersionIsWrittenBackO
     // What was there before can always be had again: by writing it back.
     must(w.scope.write_back(written.before, at, next));
     expect(shape(at) == was) << said(shape(at));
+}};
+
+// A person goes on working while they are asked: what the writing does not concern is theirs.
+E2E Xfs__AWritingLeavesWhatItDoesNotConcern{"Xfs.AWritingLeavesWhatItDoesNotConcern", tag{"write-back"},
+                                            clause{"XFS-WRITE-BACK"}, [] {
+    World w;
+    const auto at = w.project.get();
+    for (const auto* name : {"changed", "mine", "away", "d/x", "d/y", "e/x"}) write(at, name, "old");
+    const auto before = w.record();
+    auto work = must(w.scope.derive(before, "agent"));
+    write(work.directory(), "changed", "new");
+    write(work.directory(), "d/new", "new");
+    remove(work.directory(), "e");
+    const auto next = must(work.commit("run")).version;
+
+    write(at, "mine", "another");
+    write(at, "made", "made");
+    remove(at, "away");
+    const auto written = must(w.scope.write_back(next, at, before));
+    expect(shape(at) == Shape{{"changed", "f new"}, {"d", "d"}, {"d/new", "f new"}, {"d/x", "f old"}, {"d/y", "f old"},
+                              {"made", "f made"}, {"mine", "f another"}}) << said(shape(at));
+    expect(!std::ranges::contains(written.removed, std::string{"made"}));
+
+    // It concerns the directory it writes in, and one that is to go.
+    must(w.scope.write_back(written.before, at, next));
+    remove(at, "d");
+    const auto was = shape(at);
+    const auto nowhere = w.scope.write_back(next, at, before);
+    expect(!nowhere.has_value() && nowhere.error().cause == xfs::Cause::moved && shape(at) == was) << said(shape(at));
+    write(at, "d/x", "old");
+    write(at, "d/y", "old");
+    write(at, "e/mine", "kept");
+    const auto held = w.scope.write_back(next, at, before);
+    expect(!held.has_value() && held.error().cause == xfs::Cause::moved);
+    expect(eq(read(at, "e/mine"), std::string{"kept"}) && eq(read(at, "changed"), std::string{"old"}));
 }};
 
 // Taking one name of a file away changes what the volume says of its other names: they are not taken for
@@ -289,8 +424,11 @@ E2E Xfs__CollectingLeavesWhatIsNeededAndSaysWhatIsUsed{"Xfs.CollectingLeavesWhat
     }
     expect(eq(must(w.store.usage()).frozen.count, std::uint64_t{0}));
 
-    // A scope that keeps only the newest: the recorded line keeps all, its branches one each.
+    // A scope that keeps only the newest: one of each branch, and one of its records.
     auto few = must(w.store.scope("few", {{}, {}, {}, 1}));
+    const auto old = must(few.record(at, "old")).version;
+    write(at, "a", "for the records");
+    const auto recent = must(few.record(at, "recent")).version;
     auto run = must(few.derive(third, "b"));
     write(run.directory(), "a", "one");
     const auto one = must(run.commit("1")).version;
@@ -298,6 +436,7 @@ E2E Xfs__CollectingLeavesWhatIsNeededAndSaysWhatIsUsed{"Xfs.CollectingLeavesWhat
     const auto two = must(run.commit("2")).version;
     static_cast<void>(must(w.store.collect()));
     expect(!few.version(one.id).has_value() && few.version(two.id).has_value());
+    expect(!few.version(old.id).has_value() && few.version(recent.id).has_value());
     expect(must(run.changes()).changes.empty());
 
     // What cannot be read stops the collecting before anything goes: here every tree is spoilt.

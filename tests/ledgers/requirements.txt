@@ -69,8 +69,14 @@ XFS-RECORD-REPORTS
 # result and every side of it can still be had
 XFS-MERGE
 
-# a version is written into a directory only when the directory still is what is expected, nothing that
-# no version holds is removed, and what was there can be had again
+# names the caller has settled are in the merged version as stated, and are no conflict
+XFS-MERGE-SETTLED
+
+# how two texts differ is written as `diff -u` writes it: applied to the one it gives the other
+XFS-DIFFERENCE
+
+# a version is written into a directory only when what it changes there still is what is expected; the rest
+# stays as it is, nothing that no version holds is removed, and what was there can be had again
 XFS-WRITE-BACK
 
 # collecting removes only what no branch, kept version or working directory needs, removes nothing when

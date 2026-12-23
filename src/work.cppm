@@ -77,8 +77,10 @@ class WorkingDirectory {
 public:
     // Makes the branch and its directory. The branch is new, or holds `version` and is not open.
     static Result<WorkingDirectory> derive(const Place& place, const Origin& origin);
-    // The one a branch has already.
-    static Result<WorkingDirectory> open(const Place& place, const std::string& scope, const std::string& branch);
+    // The one a branch has already. `held`: the branch's directory from whoever it was given to, where that is
+    // still in use: a branch made apart cannot be made again then.
+    static Result<WorkingDirectory> open(const Place& place, const std::string& scope, const std::string& branch,
+                                         Directory held = {});
 
     // A directory like any other: write in it, or grant it to a program that is started. Of a branch made
     // apart the handle is all there is: it has no name in the store, and is made again when the branch is
@@ -881,7 +883,7 @@ Result<WorkingDirectory> WorkingDirectory::derive(const Place& place, const Orig
 }
 
 Result<WorkingDirectory> WorkingDirectory::open(const Place& place, const std::string& scope,
-                                                const std::string& branch) {
+                                                const std::string& branch, Directory held) {
     const kal_dir area = place.area->get();
     auto state = std::make_shared<State>();
     state->place  = place;
@@ -912,7 +914,9 @@ Result<WorkingDirectory> WorkingDirectory::open(const Place& place, const std::s
     auto version = place.history->version(base);
     if (!version) return std::unexpected(version.error());
     state->base = std::move(*version);
-    if (state->apart.laid.empty()) {
+    if (held) {
+        state->files = std::move(held);
+    } else if (state->apart.laid.empty()) {
         auto files = open_directory(area, at + "/files");
         if (!files) return std::unexpected(files.error());
         state->files = std::move(*files);

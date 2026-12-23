@@ -32,7 +32,9 @@ struct Rules {
     std::vector<std::string> skip;      // not recorded, and not in a branch: caches, logs
     std::vector<std::string> carry;     // in a branch, not in the history: keys, `.env`
     std::vector<std::string> only;      // when given, nothing else is recorded
-    std::size_t              keep { 0 };    // versions of a branch to keep when collecting; 0: all
+    // How many versions of each line to keep when collecting, the newest first: of a branch, of the records, and
+    // of what the directory held before it was written; 0: all.
+    std::size_t              keep { 0 };
 };
 
 }  // namespace luban::xfs

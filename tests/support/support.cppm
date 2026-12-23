@@ -42,6 +42,7 @@ struct Dir {
         if (dir.h) kal::fs::close(dir);
     }
     kal_dir get() const { return dir; }
+    kal_dir release() { return std::exchange(dir, kal_dir{}); }
 };
 
 // The directory a path's last part is in, and that part. Null when something on the way is not there.

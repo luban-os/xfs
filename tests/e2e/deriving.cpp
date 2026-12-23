@@ -447,6 +447,16 @@ E2E Xfs__ABranchKeptApartIsNotACopy{"Xfs.ABranchKeptApartIsNotACopy", tag{"deriv
     work = must(scope.working("agent"));
     expect(work.way() == Way::apart && said(must(work.changes()).changes) == changed);
 
+    // Whoever holds it can give it back: the branch is open again, and is the same for both.
+    Dir whole = open(work.directory(), ".");
+    work = xfs::WorkingDirectory{};
+    expect(!scope.working("agent").has_value());
+    work = must(scope.working("agent", xfs::Directory{open(whole.get(), ".").release()}));
+    write(whole.get(), "new", "seen by both");
+    expect(eq(read(work.directory(), "new"), std::string{"seen by both"}) && said(must(work.changes()).changes) == changed);
+    write(whole.get(), "new", "n");
+    whole = Dir{};
+
     // What a branch reads is not collected from under it.
     static_cast<void>(must(w.store.collect()));
     expect(eq(read(other.directory(), "a"), large));

@@ -127,6 +127,9 @@ apart <time> <laid>          only of a branch kept apart: when it was made, and 
 <list> <length> <item>       one line for each item
 ```
 
+While somebody has the handle of a branch kept apart, the branch cannot be made again from the two. Who opens it
+then gives the handle back (`Scope::working`).
+
 `<list>` says which list an item is of: `s` names not recorded, `c` carried and not recorded, `o` the only
 names recorded, `u` hidden, `r` read-only, `O` the only names shown, `x` names of the version that this volume
 could not hold.

@@ -5,6 +5,7 @@ export module luban.xfs.merge;
 
 import std;
 export import luban.xfs.history;
+import luban.xfs.record;
 
 export namespace luban::xfs {
 
@@ -13,6 +14,15 @@ struct MergedText {
     std::size_t conflicts { 0 };
 };
 MergedText merge_lines(std::string_view base, std::string_view ours, std::string_view theirs);
+
+// The lines by which `after` differs from `before`, as `diff -u` writes them after the two names: nothing
+// when they do not differ, or when one of them is no text.
+struct Difference {
+    std::string text;
+    std::size_t added { 0 };
+    std::size_t removed { 0 };
+};
+std::optional<Difference> difference(std::string_view before, std::string_view after);
 
 enum class Clash : std::uint8_t {
     contents,           // both changed it and the changes do not join; the merged tree has ours
@@ -27,11 +37,21 @@ struct Conflict {
     std::optional<Entry> base, ours, theirs;
 };
 
+// What the caller decides by other means than a merge by file: names, each with all that is beneath it. Of two
+// that hold a path the longer decides; there is no conflict in any.
+struct Settled {
+    std::vector<std::string> ours;      // as `ours` has them
+    std::vector<std::string> theirs;    // as `theirs` has them
+    std::vector<std::string> made;      // as they are in the directory `in`: what is not there is gone
+    kal_dir                  in {};
+};
+
 struct MergedTree {
     ContentId             tree;
     std::vector<Conflict> conflicts;    // in the order of their paths
 };
-Result<MergedTree> merge_trees(History& history, const ContentId& base, const ContentId& ours, const ContentId& theirs);
+Result<MergedTree> merge_trees(History& history, const ContentId& base, const ContentId& ours, const ContentId& theirs,
+                               const Settled& settled = {});
 
 }  // namespace luban::xfs
 
@@ -208,6 +228,13 @@ struct Merging {
         return {};
     }
 
+    // A name settled to be there is there whole: with the directories above it.
+    void put(const std::string& path, const Entry& entry) {
+        for (auto end = path.find('/'); end != path.npos; end = path.find('/', end + 1))
+            out.try_emplace(path.substr(0, end), directory_entry());
+        out.insert_or_assign(path, entry);
+    }
+
     // What is beneath must be beneath a directory.
     void keep_directories(const Listing& base, const Listing& ours, const Listing& theirs) {
         std::set<std::string> missing;
@@ -225,7 +252,78 @@ struct Merging {
     }
 };
 
+enum class Whose : std::uint8_t { both, ours, theirs, made };
+
+// Which side the caller says a path is of.
+class Deciding {
+public:
+    explicit Deciding(const Settled& settled) {
+        for (const auto& [names, whose] : {std::pair{&settled.ours, Whose::ours}, std::pair{&settled.theirs, Whose::theirs},
+                                           std::pair{&settled.made, Whose::made}})
+            for (const auto& name : *names) names_.insert_or_assign(name, whose);
+    }
+    Whose of(std::string_view path) const {
+        for (; !names_.empty(); path = path.substr(0, path.rfind('/'))) {
+            if (const auto at = names_.find(path); at != names_.end()) return at->second;
+            if (!path.contains('/')) break;
+        }
+        return Whose::both;
+    }
+
+private:
+    std::map<std::string, Whose, std::less<>> names_;
+};
+
+// The parts in which two texts differ: where each begins and ends on both sides, in lines.
+std::vector<Span> parts_of(const Lines& a, const Lines& b) {
+    const auto in_b = match(a, b);
+    std::vector<Span> out;
+    std::size_t i = 0, j = 0;
+    for (std::size_t k = 0; k <= a.size(); ++k) {
+        const bool end = k == a.size();
+        if (!end && in_b[k] == kNone) continue;
+        const auto to = end ? b.size() : in_b[k];
+        if (i < k || j < to) out.push_back({i, k, j, to});
+        i = k + 1, j = to + 1;
+    }
+    return out;
+}
+
 }  // namespace
+
+std::optional<Difference> difference(std::string_view before, std::string_view after) {
+    if (before == after || !is_text(before) || !is_text(after)) return std::nullopt;
+    constexpr std::size_t kAround = 3;
+    const auto a = lines_of(before), b = lines_of(after);
+    const auto parts = parts_of(a, b);
+    Difference out;
+    const auto line = [&](char mark, std::string_view text) {
+        out.text += mark;
+        out.text += text;
+        if (!text.ends_with('\n')) out.text += "\n\\ No newline at end of file\n";
+    };
+    const auto range = [](std::size_t from, std::size_t to) {
+        // A range of no lines is named by the line before it.
+        const auto n = to - from;
+        return n == 1 ? std::format("{}", from + 1) : std::format("{},{}", n == 0 ? from : from + 1, n);
+    };
+    for (std::size_t first = 0; first < parts.size();) {
+        auto last = first;
+        while (last + 1 < parts.size() && parts[last + 1].a0 - parts[last].a1 <= 2 * kAround) ++last;
+        const auto lead = std::min(kAround, parts[first].a0), tail = std::min(kAround, a.size() - parts[last].a1);
+        out.text += std::format("@@ -{} +{} @@\n", range(parts[first].a0 - lead, parts[last].a1 + tail),
+                                range(parts[first].b0 - lead, parts[last].b1 + tail));
+        auto i = parts[first].a0 - lead;
+        for (; first <= last; ++first) {
+            const auto& p = parts[first];
+            for (; i < p.a0; ++i) line(' ', a[i]);
+            for (; i < p.a1; ++i, ++out.removed) line('-', a[i]);
+            for (auto j = p.b0; j < p.b1; ++j, ++out.added) line('+', b[j]);
+        }
+        for (const auto end = i + tail; i < end; ++i) line(' ', a[i]);
+    }
+    return out;
+}
 
 MergedText merge_lines(std::string_view base, std::string_view ours, std::string_view theirs) {
     const auto b = lines_of(base), o = lines_of(ours), t = lines_of(theirs);
@@ -260,7 +358,8 @@ std::string_view name_of(Clash clash) {
     return names[static_cast<std::size_t>(clash)];
 }
 
-Result<MergedTree> merge_trees(History& history, const ContentId& base, const ContentId& ours, const ContentId& theirs) {
+Result<MergedTree> merge_trees(History& history, const ContentId& base, const ContentId& ours, const ContentId& theirs,
+                               const Settled& settled) {
     const auto b = history.listing(base), o = history.listing(ours), t = history.listing(theirs);
     if (!b) return std::unexpected(b.error());
     if (!o) return std::unexpected(o.error());
@@ -269,16 +368,25 @@ Result<MergedTree> merge_trees(History& history, const ContentId& base, const Co
     for (const auto* listing : {&*b, &*o, &*t})
         for (const auto& [path, _] : *listing) paths.insert(path);
     Merging merging {history, {}, {}};
+    const Deciding whose {settled};
     for (const auto view : paths) {
         const std::string path {view};
         const auto was = side(*b, path), mine = side(*o, path), other = side(*t, path);
-        if (mine == other || other == was) {
+        if (const auto decided = whose.of(path); decided != Whose::both) {
+            if (const auto& it = decided == Whose::ours ? mine : other; it && decided != Whose::made) merging.put(path, *it);
+        } else if (mine == other || other == was) {
             if (mine) merging.out.emplace(path, *mine);
         } else if (mine == was) {
             if (other) merging.out.emplace(path, *other);
         } else if (auto joined = merging.both_changed(path, was, mine, other); !joined) {
             return std::unexpected(joined.error());
         }
+    }
+    if (!settled.made.empty()) {
+        const auto made = snapshot(history, settled.in, everything(), {});
+        if (!made) return std::unexpected(made.error());
+        for (const auto& [path, entry] : made->listing)
+            if (whose.of(path) == Whose::made) merging.put(path, entry);
     }
     merging.keep_directories(*b, *o, *t);
     const auto tree = history.put_listing(merging.out);
