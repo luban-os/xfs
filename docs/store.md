@@ -61,7 +61,8 @@ any step leaves every name at a whole version; what nothing names is removed by 
 
 `cache/` and `index` are not flushed: they only save reading. A file is taken for unchanged when its size,
 its time of modification, its identity and, where the volume tells it, the volume's own time of its last
-change are what they were; what was changed within the last moments is read again.
+change are what they were; what was changed within the last moments is read again. A directory in which nothing
+differs from what was last recorded is looked at once; any other, until two looks agree.
 
 ## What is not flushed
 

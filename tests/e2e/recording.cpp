@@ -33,7 +33,7 @@ E2E Xfs__ARecordIsTheDirectory{"Xfs.ARecordIsTheDirectory", tag{"record"}, claus
     expect(fatal(told.contains("a")));
     told["a"].content = xfs::ContentId::of("not read");
     told["a"].size    = 1;
-    const auto second = must(xfs::snapshot(history, project.get(), xfs::everything(), told, {false, 1, {}}));
+    const auto second = must(xfs::snapshot(history, project.get(), xfs::everything(), told, {.keep = false, .passes = 1}));
     expect(second.listing.at("a").content == xfs::ContentId::of("not read"));
     expect(xfs::decode_cache(xfs::encode_cache(first.cache)) == first.cache);
     expect(xfs::decode_cache("3 nonsense").empty());
@@ -72,7 +72,7 @@ E2E Xfs__WhatChangesWhileItIsReadIsReadAgain{"Xfs.WhatChangesWhileItIsReadIsRead
         write(project.get(), "comes", "late");
         remove(project.get(), "goes");
     };
-    const auto taken = must(xfs::snapshot(history, project.get(), xfs::everything(), {}, {true, 8, between}));
+    const auto taken = must(xfs::snapshot(history, project.get(), xfs::everything(), {}, {.between = between}));
     expect(ge(times, 2));
     expect(!taken.listing.contains("goes") && taken.listing.contains("comes"));
     expect(taken.listing.at("f07").content == xfs::ContentId::of("new!!"));
@@ -81,9 +81,34 @@ E2E Xfs__WhatChangesWhileItIsReadIsReadAgain{"Xfs.WhatChangesWhileItIsReadIsRead
     // It never holds still: it says so and makes nothing.
     int n = 0;
     const auto restless = xfs::snapshot(history, project.get(), xfs::everything(), {},
-                                        {true, 4, [&] { write(project.get(), "f01", std::string(++n, 'x')); }});
+                                        {.passes = 4, .between = [&] { write(project.get(), "f01", std::string(++n, 'x')); }});
     expect(!restless.has_value() && restless.error().cause == xfs::Cause::changing);
     expect(eq(n, 4));
+}};
+
+// What the directory was when it was last recorded, it was at one moment: a second look would tell nothing more.
+E2E Xfs__AnUnchangedDirectoryIsLookedAtOnce{"Xfs.AnUnchangedDirectoryIsLookedAtOnce", tag{"record"},
+                                            clause{"XFS-RECORD"}, [] {
+    const Dir project = scratch("project");
+    write(project.get(), "a", "one");
+    make_dirs(project.get(), "empty");
+    xfs::History history {xfs::memory_storage()};
+    int looks = 0;
+    const auto count = [&] { ++looks; };
+    const auto first = must(xfs::snapshot(history, project.get(), xfs::everything(), {},
+                                          {.known = [](const auto&) { return false; }, .between = count}));
+    expect(eq(looks, 1));
+    looks = 0;
+    const auto known = [&](const xfs::Listing& listing) { return listing == first.listing; };
+    const auto taken = xfs::snapshot(history, project.get(), xfs::everything(), first.cache,
+                                     {.known = known, .between = [&] {
+                                         ++looks;
+                                         write(project.get(), "b", "after the look");
+                                     }});
+    expect(must(taken).listing == first.listing);
+    expect(eq(looks, 1));
+    // It differs now: it is looked at until it holds still.
+    expect(must(xfs::snapshot(history, project.get(), xfs::everything(), first.cache, {.known = known})).listing.contains("b"));
 }};
 
 // Written by another task all the while, with the same length and in quick succession.

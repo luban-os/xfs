@@ -47,6 +47,9 @@ struct Effort {
     // How often to look again while the directory moves. One: a look at a directory in use, in which a
     // file that goes while it is read is simply not there.
     int  passes { 8 };
+    // Whether the directory is known to have been so at one moment, as it was when it was last recorded:
+    // then it is not looked at again.
+    std::function<bool(const Listing&)> known {};
     std::function<void()> between {};    // called after the first copy of each pass (tests)
 };
 
@@ -328,7 +331,7 @@ Result<Snapshot> snapshot(History& history, kal_dir directory, const Classify& c
         if (effort.between) effort.between();
         out.notes = first->notes;
         note_shared(first->found, out.notes);
-        if (effort.passes == 1) return out;
+        if (effort.passes == 1 || (effort.known && effort.known(out.listing))) return out;
         auto second = scan(directory, classify);
         if (!second) return std::unexpected(second.error());
         if (*copied && !first->moved && !second->moved && same(first->found, second->found)) {

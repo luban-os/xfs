@@ -293,19 +293,25 @@ Result<Recorded> Scope::record(kal_dir from, std::string label) {
             return Take::record;
         return Take::ignore;
     };
-    auto taken = snapshot(history, from, choose, decode_cache(cached));
+    const auto ref  = "recorded/" + name_;
+    const auto last = history.head(ref);
+    if (!last) return std::unexpected(last.error());
+    std::optional<Version> before;
+    if (*last) {
+        auto version = history.version(**last);
+        if (!version) return std::unexpected(version.error());
+        before = std::move(*version);
+    }
+    const auto as_before = [&](const Listing& listing) {
+        const auto tree = trees_of(listing, [](const Tree& made) -> Result<ContentId> { return made.id(); });
+        return before && tree && *tree == before->tree;
+    };
+    auto taken = snapshot(history, from, choose, decode_cache(cached), {.known = as_before});
     if (!taken) return std::unexpected(taken.error());
     const auto tree = history.put_listing(taken->listing);
     if (!tree) return std::unexpected(tree.error());
-    const auto ref = "recorded/" + name_;
-    const auto last = history.head(ref);
-    if (!last) return std::unexpected(last.error());
     std::optional<Version> version;
-    if (*last) {
-        auto before = history.version(**last);
-        if (!before) return std::unexpected(before.error());
-        if (before->tree == *tree) version = std::move(*before);
-    }
+    if (before && before->tree == *tree) version = std::move(before);
     if (!version) {
         auto made = history.put_version(*tree, *last ? std::vector{**last} : std::vector<ContentId>{}, std::move(label));
         if (!made) return std::unexpected(made.error());

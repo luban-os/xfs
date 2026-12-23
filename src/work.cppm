@@ -565,7 +565,7 @@ Result<WorkingDirectory::State::Collected> WorkingDirectory::State::collect(bool
         if (standing == Standing::plain || standing == Standing::read_only) return Take::record;
         return standing == Standing::carried && directory ? Take::record : Take::present;
     };
-    auto now = snapshot(history, files.get(), choose, *known, {keep, keep ? 8 : 1, {}});
+    auto now = snapshot(history, files.get(), choose, *known, {.keep = keep, .passes = keep ? 8 : 1});
     if (!now) return std::unexpected(now.error());
 
     Collected out {std::move(*before), std::move(now->listing), {}, std::move(now->notes), std::move(now->cache)};

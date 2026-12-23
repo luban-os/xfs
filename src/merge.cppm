@@ -383,7 +383,13 @@ Result<MergedTree> merge_trees(History& history, const ContentId& base, const Co
         }
     }
     if (!settled.made.empty()) {
-        const auto made = snapshot(history, settled.in, everything(), {});
+        // Nothing else of the directory is looked at: it may hold much that is not asked for.
+        const auto on_the_way = [&](std::string_view path) {
+            return std::ranges::any_of(settled.made, [&](const auto& name) { return name.starts_with(path) && name.size() > path.size() && name[path.size()] == '/'; });
+        };
+        const auto made = snapshot(history, settled.in, [&](std::string_view path, Node node) {
+            return whose.of(path) == Whose::made || (node == Node::directory && on_the_way(path)) ? Take::record : Take::ignore;
+        }, {});
         if (!made) return std::unexpected(made.error());
         for (const auto& [path, entry] : made->listing)
             if (whose.of(path) == Whose::made) merging.put(path, entry);

@@ -213,6 +213,8 @@ E2E Xfs__WhatTheCallerSettledIsNotMerged{"Xfs.WhatTheCallerSettledIsNotMerged", 
     const auto made = scratch("made");
     write(made.get(), "three", "joined elsewhere\n");
     write(made.get(), "far/below/new", "made\n");
+    write(made.get(), "one", "not asked for\n");
+    write(made.get(), "other/file", "not asked for\n");
     const auto merged = must(w.scope.merge(base, ours, theirs, "m",
                                            {.ours = {"state", "one"}, .theirs = {"two", "state/deep/theirs"},
                                             .made = {"three", "gone", "far"}, .in = made.get()}));
