@@ -1,0 +1,17 @@
+# xfs' requirements ([ledger.requirements] of mtest.toml): a case meets one by stating its clause and
+# passing.
+
+# equal bytes have equal names, and the name says which algorithm gave it
+XFS-CONTENT-NAMES
+
+# a directory is written one way only: what is read back is what was written, and bytes written any
+# other way are refused
+XFS-TREE-ONE-WAY
+
+# a version keeps when a file was last modified and whether it may be executed: a build tool decides by
+# the time what to compile again
+XFS-TREE-TIMES
+
+# what differs between two directories is listed completely and in order, by a walk that does not read
+# the directories that hold the same
+XFS-COMPARE
