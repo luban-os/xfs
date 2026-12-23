@@ -415,7 +415,9 @@ Result<Scope> Store::scope(std::string_view name, const Rules& rules) {
 }
 
 Result<Collected> Store::collect() {
-    // Everything is marked before anything goes: a history that cannot be read loses nothing.
+    // Everything is marked before anything goes, from what the storage holds and nothing remembered: a
+    // history that cannot be read loses nothing.
+    place_.history->forget();
     const auto marks = marks_of(place_);
     if (!marks) return std::unexpected(marks.error());
     const kal_dir area = place_.area->get();

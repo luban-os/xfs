@@ -56,3 +56,18 @@ XFS-RECORD
 
 # what a version does not hold as the directory does is reported
 XFS-RECORD-REPORTS
+
+# two versions from a common one are made one, by file and by line within text files; a conflict is a
+# result and every side of it can still be had
+XFS-MERGE
+
+# a version is written into a directory only when the directory still is what is expected, nothing that
+# no version holds is removed, and what was there can be had again
+XFS-WRITE-BACK
+
+# collecting removes only what no branch, kept version or working directory needs, removes nothing when
+# the history cannot be read, and what is used is accounted for
+XFS-COLLECT
+
+# a version can be laid out as a directory that is only read
+XFS-FROZEN
