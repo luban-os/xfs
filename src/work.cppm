@@ -8,6 +8,7 @@ export import luban.xfs.compare;
 export import luban.xfs.history;
 export import luban.xfs.record;
 export import luban.xfs.rules;
+export import luban.xfs.writeback;
 
 export namespace luban::xfs {
 
@@ -56,6 +57,17 @@ struct Committed {
     std::vector<Note>    notes;
 };
 
+// Other contents in a branch for some files of its version. A branch begins with what `give` answers for a file
+// that `named` says yes to, and what it records or shows as changed of such a file is what `take_back` answers;
+// `from` is what the file held before it was given. take_back(path, give(path, x), x) must be x: what was given
+// and not touched since is no change. No other file is read for it, and carried files stay as they are.
+struct Filter {
+    std::function<bool(std::string_view path)> named;
+    std::function<std::optional<std::string>(std::string_view path, std::string_view contents)> give;    // nothing: as it is
+    std::function<std::string(std::string_view path, std::string_view contents, std::string_view from)> take_back;
+    explicit operator bool() const { return named && give && take_back; }
+};
+
 // Where the histories and the working directories are.
 struct Place {
     std::shared_ptr<History>         history;
@@ -71,6 +83,7 @@ struct Origin {
     Hidden                 hidden;
     std::optional<kal_dir> carry_from;    // the directory carried names are copied from
     std::optional<Way>     way;           // asked for; nothing: as large as the version is
+    Filter                 filter {};
 };
 
 class WorkingDirectory {
@@ -78,9 +91,10 @@ public:
     // Makes the branch and its directory. The branch is new, or holds `version` and is not open.
     static Result<WorkingDirectory> derive(const Place& place, const Origin& origin);
     // The one a branch has already. `held`: the branch's directory from whoever it was given to, where that is
-    // still in use: a branch made apart cannot be made again then.
+    // still in use: a branch made apart cannot be made again then. A branch that was given other contents is
+    // opened with what takes them back.
     static Result<WorkingDirectory> open(const Place& place, const std::string& scope, const std::string& branch,
-                                         Directory held = {});
+                                         Directory held = {}, Filter filter = {});
 
     // A directory like any other: write in it, or grant it to a program that is started. Of a branch made
     // apart the handle is all there is: it has no name in the store, and is made again when the branch is
@@ -97,6 +111,9 @@ public:
     // Records what changed as a version and moves the branch to it. What writes into the directory
     // should be paused; one that does not hold still is said to be changing.
     Result<Committed> commit(std::string label);
+    // A version written into this directory, as xfs::write_back into an ordinary one, in this directory's terms:
+    // what was given here is compared as what it was given from, and what comes is given as at the start.
+    Result<WrittenBack> write_back(WriteBack what);
     // Removes the directory and what was not committed. The branch keeps its versions.
     Result<void> discard();
 
@@ -110,6 +127,9 @@ Result<std::vector<std::pair<std::string, std::string>>> working_directories(kal
 // The versions they stand on, for what collects.
 Result<std::vector<ContentId>> working_bases(const Place& place);
 
+// The contents working directories take what was given back by, for what collects.
+Result<std::vector<ContentId>> working_given(const Place& place);
+
 // A laid out tree a branch made apart reads: its name beneath `area`, and the tree it was laid from.
 struct Laid {
     std::string name;
@@ -119,7 +139,8 @@ Result<std::vector<Laid>> working_laid(const Place& place);
 
 // A version laid out as a directory, to be read and never written: files are second names of what the
 // store holds where that says the same, copies otherwise. It can be removed and made again at any time.
-Result<Directory> freeze(const Place& place, const Version& version);
+// With a filter: as a branch of the version begins.
+Result<Directory> freeze(const Place& place, const Version& version, const Filter& filter = {});
 
 }  // namespace luban::xfs
 
@@ -135,6 +156,9 @@ namespace {
 
 constexpr std::string_view kState = "luban-xfs-work 1\n";
 constexpr std::string_view kLaid  = "frozen/";
+
+// Of each file that was given other contents, what it was given from.
+using Given = std::map<std::string, ContentId, std::less<>>;
 
 // The six lists a state holds, by the letter it writes before each of their items.
 struct Lists {
@@ -160,12 +184,14 @@ struct Stored_ {
     bool      ready { false };
     Lists     lists;
     Apart     apart {};
+    Given     given {};
 };
 
 std::string encode_state(Stored_ state) {
     std::string out = std::format("{}ready {}\nbase {}\npending {}\n", kState, state.ready ? 1 : 0, state.base.text(),
                                   state.pending.empty() ? "-" : state.pending.text());
     if (!state.apart.laid.empty()) out += std::format("apart {} {}\n", state.apart.made, state.apart.laid);
+    for (const auto& [path, from] : state.given) out += std::format("g {} {} {}\n", from.text(), path.size(), path);
     for (const auto& [letter, list] : state.lists.all())
         for (const auto& item : *list) out += std::format("{} {} {}\n", letter, item.size(), item);
     return out;
@@ -194,6 +220,18 @@ std::optional<Stored_> decode_state(std::string_view bytes) {
             || std::from_chars(apart->data(), apart->data() + space, out.apart.made).ec != std::errc{})
             return std::nullopt;
         out.apart.laid = apart->substr(space + 1);
+    }
+    while (bytes.starts_with("g ")) {
+        const auto space = bytes.find(' ', 2);
+        const auto next  = space == bytes.npos ? bytes.npos : bytes.find(' ', space + 1);
+        if (next == bytes.npos) return std::nullopt;
+        const auto from = ContentId::parse(bytes.substr(2, space - 2));
+        std::size_t length = 0;
+        if (!from || std::from_chars(bytes.data() + space + 1, bytes.data() + next, length).ec != std::errc{}
+            || bytes.size() < next + length + 2)
+            return std::nullopt;
+        out.given.emplace(bytes.substr(next + 1, length), *from);
+        bytes.remove_prefix(next + length + 2);
     }
     auto lists = out.lists.all();
     while (!bytes.empty()) {
@@ -455,12 +493,68 @@ Result<File> hold(kal_dir area, const std::string& at) {
 
 }  // namespace
 
+namespace {
+
+using Wanted = std::function<bool(const std::string&, Kind)>;
+
+// Contents as an entry names them: put into the store where `keep`, else only named.
+Result<ContentId> named_as(History& history, std::string_view bytes, bool keep) {
+    if (!keep) return ContentId::of(bytes);
+    const auto stored = history.put_bytes(Shelf::contents, bytes);
+    if (!stored) return std::unexpected(stored.error());
+    return stored->id;
+}
+
+// The entry of a file, given what the filter answers for it. False: it stays as it is.
+Result<bool> give_one(History& history, const Filter& filter, std::string_view path, Entry& entry) {
+    const auto bytes = history.content_bytes(entry.content);
+    if (!bytes) return std::unexpected(bytes.error());
+    const auto other = filter.give(path, *bytes);
+    if (!other || *other == *bytes) return false;
+    const auto id = named_as(history, *other, true);
+    if (!id) return std::unexpected(id.error());
+    entry.content = *id;
+    entry.size    = other->size();
+    return true;
+}
+
+// A tree with what the filter gives in it, and of each file given what it was.
+struct GivenTree {
+    ContentId tree;
+    Given     from;
+};
+
+Result<GivenTree> give(History& history, const ContentId& tree, const Filter& filter, const Wanted& wanted) {
+    GivenTree out {tree, {}};
+    if (!filter) return out;
+    auto listing = history.listing(tree);
+    if (!listing) return std::unexpected(listing.error());
+    for (auto& [path, entry] : *listing) {
+        if (entry.kind != Kind::file || !filter.named(path) || !wanted(path, entry.kind)) continue;
+        const auto from  = entry.content;
+        const auto given = give_one(history, filter, path, entry);
+        if (!given) return std::unexpected(given.error());
+        if (*given) out.from.emplace(path, from);
+    }
+    if (out.from.empty()) return out;
+    const auto made = history.put_listing(*listing);
+    if (!made) return std::unexpected(made.error());
+    // What is laid out from it can be laid again.
+    if (auto settled = history.storage().settle(); !settled) return std::unexpected(settled.error());
+    out.tree = *made;
+    return out;
+}
+
+}  // namespace
+
 struct WorkingDirectory::State {
     Place       place;
     std::string scope, branch;
     Version     base;
     Lists       lists;
     Apart       apart;
+    Given       given;
+    Filter      filter;
     Directory   files;
     File        lock;
     std::mutex  guard;
@@ -468,7 +562,7 @@ struct WorkingDirectory::State {
     std::string at() const { return home(scope, branch); }
 
     Result<void> save(const ContentId& pending = {}) {
-        return write_state(place.area->get(), at(), {base.id, pending, true, lists, apart});
+        return write_state(place.area->get(), at(), {base.id, pending, true, lists, apart, given});
     }
 
     Result<Cache> index() const {
@@ -494,9 +588,11 @@ struct WorkingDirectory::State {
         std::vector<Note>    notes;
         Cache                cache;
     };
-    Result<bool>  derive_apart();
-    Result<Cache> derive_copy();
+    Result<bool>  derive_apart(const ContentId& tree);
+    Result<Cache> derive_copy(const ContentId& tree);
     Result<Collected> collect(bool keep);
+    Result<void> take_back(Listing& after, const Listing& before, bool keep);
+    Result<void> in_its_terms(WriteBack& what);
     // The files of a branch made apart have no record of their own: what the version says of them stands
     // in for one, but for those too new when the branch was made to be told by their time.
     void expect(const Listing& version, const View& view, Cache& known) const;
@@ -508,7 +604,7 @@ struct WorkingDirectory::State {
 void WorkingDirectory::State::expect(const Listing& version, const View& view, Cache& known) const {
     for (const auto& [path, entry] : version) {
         if (entry.kind != Kind::file || recent(entry.modified_ns, apart.made)) continue;
-        if (view.of(path, false) == Standing::carried) continue;
+        if (view.of(path, false) == Standing::carried || given.contains(path)) continue;
         known.try_emplace(path, Cached{entry.size, entry.modified_ns, apart.made, {}, entry.modified_ns,
                                        entry.executable, entry.content});
     }
@@ -573,6 +669,7 @@ Result<WorkingDirectory::State::Collected> WorkingDirectory::State::collect(bool
     std::erase_if(out.after, [&](const auto& e) {
         return view.of(e.first, e.second.kind == Kind::directory) == Standing::carried;
     });
+    if (auto back = take_back(out.after, out.before, keep); !back) return std::unexpected(back.error());
     std::vector<std::string> noticed;
     for (const auto& path : now->present) {
         const auto info = look(files.get(), path);
@@ -623,6 +720,94 @@ Result<WorkingDirectory::State::Collected> WorkingDirectory::State::collect(bool
     return out;
 }
 
+// What was given is turned back: a file of which nothing else was made is as the version has it.
+Result<void> WorkingDirectory::State::take_back(Listing& after, const Listing& before, bool keep) {
+    History& history = *place.history;
+    for (const auto& [path, from] : given) {
+        const auto is = after.find(path);
+        if (is == after.end() || is->second.kind != Kind::file) continue;
+        const auto held = keep ? history.content_bytes(is->second.content) : read_text(files.get(), path);
+        if (!held) {
+            if (held.error().cause == Cause::not_found) continue;    // gone since it was looked at
+            return std::unexpected(held.error());
+        }
+        const auto began = history.content_bytes(from);
+        if (!began) return std::unexpected(began.error());
+        const auto back = filter.take_back(path, *held, *began);
+        const auto id = named_as(history, back, keep);
+        if (!id) return std::unexpected(id.error());
+        const auto was = before.find(path);
+        if (was != before.end() && was->second.kind == Kind::file && was->second.content == *id
+            && was->second.executable == is->second.executable)
+            is->second = was->second;
+        else
+            is->second = file_entry(*id, back.size(), is->second.modified_ns, is->second.executable);
+    }
+    return {};
+}
+
+// The two versions of a writing as this directory would hold them. Of a named file that differs between them: where
+// the directory's, turned back, is as expected, that is what is expected, and what comes is given; where it is what
+// comes, it is there already. Anything else is left for the writing to refuse.
+Result<void> WorkingDirectory::State::in_its_terms(WriteBack& what) {
+    if (!filter) return {};
+    History& history = *place.history;
+    auto expected = history.listing(what.expected.tree);
+    if (!expected) return std::unexpected(expected.error());
+    auto target = history.listing(what.target.tree);
+    if (!target) return std::unexpected(target.error());
+    std::set<std::string> paths;
+    for (const auto* side : {&*expected, &*target})
+        for (const auto& [path, entry] : *side)
+            if (entry.kind == Kind::file && (given.contains(path) || filter.named(path))) paths.insert(path);
+    for (const auto& path : paths) {
+        const auto was = expected->find(path);
+        const auto comes = target->find(path);
+        const bool there = was != expected->end() && was->second.kind == Kind::file;
+        const bool coming = comes != target->end() && comes->second.kind == Kind::file;
+        if (there && coming && was->second.content == comes->second.content
+            && was->second.executable == comes->second.executable)
+            continue;
+        const auto info = look(files.get(), path);
+        if (!info) return std::unexpected(info.error());
+        if (info->node == Node::file) {
+            const auto held = read_text(files.get(), path);
+            if (!held) return std::unexpected(held.error());
+            auto real = *held;
+            if (const auto from = given.find(path); from != given.end()) {
+                const auto began = history.content_bytes(from->second);
+                if (!began) return std::unexpected(began.error());
+                real = filter.take_back(path, *held, *began);
+            }
+            const auto id = ContentId::of(real);
+            const auto here = named_as(history, *held, true);
+            if (!here) return std::unexpected(here.error());
+            if (coming && comes->second.content == id) {
+                given.insert_or_assign(path, id);
+                comes->second.content = *here;
+                comes->second.size    = held->size();
+                continue;
+            }
+            if (!there || was->second.content != id) continue;
+            was->second.content = *here;
+            was->second.size    = held->size();
+        }
+        if (!coming) continue;
+        const auto from = comes->second.content;
+        const auto other = give_one(history, filter, path, comes->second);
+        if (!other) return std::unexpected(other.error());
+        if (*other) given.insert_or_assign(path, from);
+        else given.erase(path);
+    }
+    const auto expects = history.put_listing(*expected);
+    if (!expects) return std::unexpected(expects.error());
+    const auto brings = history.put_listing(*target);
+    if (!brings) return std::unexpected(brings.error());
+    what.expected.tree = *expects;
+    what.target.tree   = *brings;
+    return history.storage().settle();
+}
+
 Result<std::vector<Change>> WorkingDirectory::State::differences(const ContentId& before, const Listing& after) const {
     History& history = *place.history;
     std::map<ContentId, std::shared_ptr<const Tree>> made;
@@ -651,8 +836,6 @@ std::string_view name_of(Why why) {
 }
 
 namespace {
-
-using Wanted = std::function<bool(const std::string&, Kind)>;
 
 // The name beneath `area` of a tree laid out under frozen/: all of it, or what `wanted` takes, which `what`
 // tells from anything else that may be wanted of a tree. Whole or not there; one laid out before the store
@@ -773,14 +956,14 @@ Result<std::int64_t> volume_time(kal_dir area, const std::string& at) {
 }  // namespace
 
 // Makes the directory of a branch apart. False where that cannot be done here, and nothing is left.
-Result<bool> WorkingDirectory::State::derive_apart() {
+Result<bool> WorkingDirectory::State::derive_apart(const ContentId& tree) {
     const kal_dir area = place.area->get();
     const auto kept = make_directories(area, at() + "/kept");
     if (!kept) return std::unexpected(kept.error());
     if (volume_has(kept->get(), kal::fs::apart) && kal_fs_dir_apart != nullptr) {
         const bool fold = !volume_has(area, kal::fs::case_sensitive);
         const View view {lists, fold};
-        const auto laid = lay_frozen(*place.history, area, base.tree, shown(view), asked_of(lists, fold));
+        const auto laid = lay_frozen(*place.history, area, tree, shown(view), asked_of(lists, fold));
         if (!laid && laid.error().cause != Cause::unsupported) return std::unexpected(laid.error());
         if (laid) {
             auto out = apart_over(area, *laid, at());
@@ -800,13 +983,13 @@ Result<bool> WorkingDirectory::State::derive_apart() {
     return false;
 }
 
-// The copy: every file of the version that is shown, written into files/.
-Result<Cache> WorkingDirectory::State::derive_copy() {
+// The copy: every file of the tree that is shown, written into files/.
+Result<Cache> WorkingDirectory::State::derive_copy(const ContentId& tree) {
     auto made = make_directories(place.area->get(), at() + "/files");
     if (!made) return std::unexpected(made.error());
     files = std::move(*made);
     const View view {lists, !volume_has(files.get(), kal::fs::case_sensitive)};
-    const auto listing = place.history->listing(base.tree);
+    const auto listing = place.history->listing(tree);
     if (!listing) return std::unexpected(listing.error());
     auto placed = lay_out(*place.history, *listing, files.get(), shown(view), false);
     if (!placed) return std::unexpected(placed.error());
@@ -832,6 +1015,7 @@ Result<WorkingDirectory> WorkingDirectory::derive(const Place& place, const Orig
     state->branch = origin.branch;
     state->base   = origin.version;
     state->lists  = {origin.rules, origin.hidden, {}};
+    state->filter = origin.filter;
     const auto at = state->at();
     const auto there = read_state(area, at);
     if (!there) return std::unexpected(there.error());
@@ -854,14 +1038,19 @@ Result<WorkingDirectory> WorkingDirectory::derive(const Place& place, const Orig
         if (!small) return std::unexpected(small.error());
         way = *small ? Way::copy : Way::apart;
     }
+    // What is given is in what is laid out: what it was given from is nowhere the branch reaches.
+    const View seen {state->lists, !volume_has(area, kal::fs::case_sensitive)};
+    auto given = give(history, state->base.tree, state->filter, shown(seen));
+    if (!given) return std::unexpected(given.error());
+    state->given = std::move(given->from);
     bool apart = false;
     if (way == Way::apart) {
-        const auto made = state->derive_apart();
+        const auto made = state->derive_apart(given->tree);
         if (!made) return std::unexpected(made.error());
         apart = *made;
     }
     if (!apart) {
-        auto copied = state->derive_copy();
+        auto copied = state->derive_copy(given->tree);
         if (!copied) return std::unexpected(copied.error());
         index = std::move(*copied);
     }
@@ -885,7 +1074,7 @@ Result<WorkingDirectory> WorkingDirectory::derive(const Place& place, const Orig
 }
 
 Result<WorkingDirectory> WorkingDirectory::open(const Place& place, const std::string& scope,
-                                                const std::string& branch, Directory held) {
+                                                const std::string& branch, Directory held, Filter filter) {
     const kal_dir area = place.area->get();
     auto state = std::make_shared<State>();
     state->place  = place;
@@ -904,8 +1093,12 @@ Result<WorkingDirectory> WorkingDirectory::open(const Place& place, const std::s
     found = read_state(area, at);
     if (!found) return std::unexpected(found.error());
     if (!*found) return fail(Cause::not_found, "the branch has no working directory");
-    state->lists = std::move((*found)->lists);
-    state->apart = std::move((*found)->apart);
+    state->lists  = std::move((*found)->lists);
+    state->apart  = std::move((*found)->apart);
+    state->given  = std::move((*found)->given);
+    state->filter = std::move(filter);
+    if (!state->given.empty() && !state->filter)
+        return fail(Cause::invalid, "the branch was given other contents: it is opened with what takes them back");
     ContentId base = (*found)->base;
     // A commit that ended after it moved the branch and before it said so.
     if (!(*found)->pending.empty()) {
@@ -1001,12 +1194,30 @@ Result<Committed> WorkingDirectory::commit(std::string label) {
     return out;
 }
 
+Result<WrittenBack> WorkingDirectory::write_back(WriteBack what) {
+    if (!state_) return fail(Cause::invalid, "the working directory was discarded");
+    const std::lock_guard guard {state_->guard};
+    const std::shared_lock adding {state_->place.history->adding()};
+    const auto before = state_->given;
+    if (auto turned = state_->in_its_terms(what); !turned) return std::unexpected(turned.error());
+    // Said before anything is written: after an end in the middle, what has come is still taken back.
+    if (state_->given != before)
+        if (auto saved = state_->save(); !saved) return std::unexpected(saved.error());
+    auto written = xfs::write_back(*state_->place.history, state_->files.get(), what);
+    if (!written && state_->given != before) {
+        state_->given = before;
+        if (auto saved = state_->save(); !saved) return std::unexpected(saved.error());
+    }
+    return written;
+}
+
 Result<void> WorkingDirectory::discard() {
     if (!state_) return {};
     const auto area = state_->place.area;
     const auto at = state_->at();
     // Said to be unfinished first: what is left by an end here is not taken for a whole directory.
-    if (auto marked = write_state(area->get(), at, {state_->base.id, {}, false, state_->lists, state_->apart}); !marked)
+    if (auto marked = write_state(area->get(), at, {state_->base.id, {}, false, state_->lists, state_->apart, state_->given});
+        !marked)
         return marked;
     state_->files = Directory{};
     state_->lock  = File{};
@@ -1043,6 +1254,19 @@ Result<std::vector<ContentId>> working_bases(const Place& place) {
     return out;
 }
 
+Result<std::vector<ContentId>> working_given(const Place& place) {
+    const auto all = working_directories(place.area->get());
+    if (!all) return std::unexpected(all.error());
+    std::vector<ContentId> out;
+    for (const auto& [scope, branch] : *all) {
+        const auto state = read_state(place.area->get(), home(scope, branch));
+        if (!state) return std::unexpected(state.error());
+        if (!*state) continue;
+        for (const auto& [_, from] : (*state)->given) out.push_back(from);
+    }
+    return out;
+}
+
 Result<std::vector<Laid>> working_laid(const Place& place) {
     const auto all = working_directories(place.area->get());
     if (!all) return std::unexpected(all.error());
@@ -1059,9 +1283,12 @@ Result<std::vector<Laid>> working_laid(const Place& place) {
     return out;
 }
 
-Result<Directory> freeze(const Place& place, const Version& version) {
+Result<Directory> freeze(const Place& place, const Version& version, const Filter& filter) {
     const kal_dir area = place.area->get();
-    const auto at = lay_frozen(*place.history, area, version.tree, [](const std::string&, Kind) { return true; });
+    const Wanted all = [](const std::string&, Kind) { return true; };
+    const auto given = give(*place.history, version.tree, filter, all);
+    if (!given) return std::unexpected(given.error());
+    const auto at = lay_frozen(*place.history, area, given->tree, all);
     if (!at) return std::unexpected(at.error());
     auto frozen = open_directory(area, *at);
     if (!frozen || !volume_has(frozen->get(), kal::fs::attenuate)) return frozen;

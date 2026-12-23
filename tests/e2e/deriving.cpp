@@ -486,3 +486,137 @@ E2E Xfs__ABranchKeptApartIsNotACopy{"Xfs.ABranchKeptApartIsNotACopy", tag{"deriv
     const auto usage = must(w.store.usage());
     expect(usage.working.empty() && usage.frozen == xfs::Amount{});
 }};
+
+namespace {
+
+// A filter that hides each word beginning with `key-`, as a mark told by the word itself; it keeps what it
+// was asked about. Files ending in `.env` are its business.
+struct Hides {
+    std::shared_ptr<std::set<std::string>> read = std::make_shared<std::set<std::string>>();
+
+    static std::vector<std::pair<std::string, std::string>> words(std::string_view text) {
+        std::vector<std::pair<std::string, std::string>> out;
+        for (auto at = text.find("key-"); at != text.npos; at = text.find("key-", at + 4)) {
+            const auto end = std::min(text.find('\n', at), text.size());
+            const std::string word {text.substr(at, end - at)};
+            out.emplace_back(word, std::format("<mark {}>", word.substr(4)));
+        }
+        return out;
+    }
+    static std::string replaced(std::string text, std::string_view from, std::string_view to) {
+        for (auto at = text.find(from); at != text.npos; at = text.find(from, at + to.size()))
+            text.replace(at, from.size(), to);
+        return text;
+    }
+    xfs::Filter filter() const {
+        return {.named = [](std::string_view path) { return path.ends_with(".env"); },
+                .give = [read = read](std::string_view path, std::string_view contents) -> std::optional<std::string> {
+                    read->emplace(path);
+                    std::string out {contents};
+                    for (const auto& [word, mark] : words(contents)) out = replaced(std::move(out), word, mark);
+                    return out;
+                },
+                .take_back = [](std::string_view, std::string_view contents, std::string_view from) {
+                    std::string out {contents};
+                    // By other words than the one that hid them: what the mark says is part of the word.
+                    for (const auto& [word, mark] : words(from)) out = replaced(std::move(out), mark, word);
+                    return out;
+                }};
+    }
+};
+
+std::string text_of(xfs::Scope& scope, const xfs::Version& version, const std::string& path) {
+    for (const auto& change : must(scope.compare(xfs::Version{}, version))) {
+        if (change.path != path) continue;
+        auto source = must(scope.content(change.after->content));
+        std::array<std::byte, 256> piece {};
+        const auto n = must(source->read(piece));
+        return {reinterpret_cast<const char*>(piece.data()), n};
+    }
+    return "(absent)";
+}
+
+}  // namespace
+
+E2E Xfs__ABranchIsGivenOtherContents{"Xfs.ABranchIsGivenOtherContents", tag{"derive"}, clause{"XFS-GIVEN"}, [] {
+    for (const auto way : ways()) {
+        World w;
+        const Hides hides;
+        const auto at = w.project.get();
+        write(at, ".env", "A=key-one\nB=2\n");
+        write(at, "sub/x.env", "no secret\n");
+        write(at, "plain", "A=key-one\n");
+        auto scope = must(w.store.scope("project", {}, hides.filter()));
+        const auto version = must(scope.record(at, "first")).version;
+        auto work = must(scope.derive(version, "agent", {}, std::nullopt, way));
+        const auto in = work.directory();
+        expect(eq(read(in, ".env"), std::string{"A=<mark one>\nB=2\n"}));
+        expect(eq(read(in, "plain"), std::string{"A=key-one\n"})) << "a file that is not named stays";
+        expect(*hides.read == std::set<std::string>{".env", "sub/x.env"}) << "no other file is read for it";
+
+        // What was given and not touched is no change: not to look at, not to compare, not to commit.
+        expect(must(work.changes()).changes.empty());
+        const auto nothing = must(work.commit("nothing"));
+        expect(nothing.version == version && nothing.changes.empty());
+
+        write(in, ".env", "A=<mark one>\nB=3\n");
+        write(in, "copy", "<mark one>\n");
+        expect(said(must(work.changes()).changes) == Lines{"changed .env", "added copy"});
+        const auto committed = must(work.commit("run"));
+        expect(eq(text_of(scope, committed.version, ".env"), std::string{"A=key-one\nB=3\n"}));
+        expect(eq(text_of(scope, committed.version, "copy"), std::string{"<mark one>\n"})) << "a mark elsewhere stays one";
+        expect(eq(read(in, ".env"), std::string{"A=<mark one>\nB=3\n"})) << "the directory keeps what it has";
+        expect(must(work.changes()).changes.empty());
+
+        // It is opened again only with what takes back; what a collection leaves is enough for that.
+        work  = xfs::WorkingDirectory{};
+        scope = xfs::Scope{};
+        w.reopen();
+        auto bare = w.scope();
+        const auto without = bare.working("agent");
+        expect(!without.has_value() && without.error().cause == xfs::Cause::invalid);
+        scope = must(w.store.scope("project", {}, hides.filter()));
+        must(w.store.collect());
+        work = must(scope.working("agent"));
+        expect(must(work.changes()).changes.empty());
+        expect(said(must(work.changes(version)).changes) == Lines{"changed .env", "added copy"});
+        // A file taken away and put back as it was given is still the one it was.
+        remove(work.directory(), ".env");
+        write(work.directory(), ".env", "A=<mark one>\nB=3\n");
+        expect(must(work.changes()).changes.empty());
+        // A version to be read is as a branch of it begins.
+        const auto frozen = must(scope.freeze(version));
+        expect(eq(read(frozen.get(), ".env"), std::string{"A=<mark one>\nB=2\n"}));
+    }
+}};
+
+E2E Xfs__AVersionWrittenIntoABranchIsGivenThere{"Xfs.AVersionWrittenIntoABranchIsGivenThere", tag{"write-back"},
+                                               clause{"XFS-GIVEN"}, [] {
+    for (const auto way : ways()) {
+        World w;
+        const Hides hides;
+        const auto at = w.project.get();
+        write(at, ".env", "A=key-one\n");
+        auto scope = must(w.store.scope("project", {}, hides.filter()));
+        const auto version = must(scope.record(at, "first")).version;
+        auto work = must(scope.derive(version, "agent", {}, std::nullopt, way));
+        const auto in = work.directory();
+
+        write(at, ".env", "A=key-two\n");
+        write(at, "new.env", "N=key-new\n");
+        const auto next = must(scope.record(at, "next")).version;
+        must(scope.write_back(next, work, version));
+        expect(eq(read(in, ".env"), std::string{"A=<mark two>\n"}));
+        expect(eq(read(in, "new.env"), std::string{"N=<mark new>\n"}));
+        expect(must(work.changes(next)).changes.empty());
+
+        // What the branch changed itself is not written over.
+        write(in, ".env", "A=<mark two>\nMINE=1\n");
+        write(at, ".env", "A=key-three\n");
+        const auto last = must(scope.record(at, "last")).version;
+        const auto refused = scope.write_back(last, work, next);
+        expect(!refused.has_value() && refused.error().cause == xfs::Cause::moved);
+        expect(eq(read(in, ".env"), std::string{"A=<mark two>\nMINE=1\n"}));
+        expect(said(must(work.changes(next)).changes) == Lines{"changed .env"});
+    }
+}};

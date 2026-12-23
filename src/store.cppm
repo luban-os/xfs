@@ -52,6 +52,9 @@ public:
     Result<Merged> merge(const Version& base, const Version& ours, const Version& theirs, std::string label,
                          const Settled& settled = {});
     Result<WrittenBack> write_back(const Version& version, kal_dir to, const Version& expected, Time time = Time::of_the_version);
+    // Into a branch's working directory, where what was given to it counts as what it was given from.
+    Result<WrittenBack> write_back(const Version& version, WorkingDirectory& into, const Version& expected,
+                                   Time time = Time::of_the_version);
     Result<Directory> freeze(const Version& version);
 
     Result<Version> version(const ContentId& id);
@@ -73,6 +76,7 @@ private:
     Place       place_;
     std::string name_;    // encoded
     Rules       rules_;
+    Filter      filter_;
     std::string under(std::string_view kind, std::string_view name) const;
     Cache       known() const;    // of the last record()
 };
@@ -84,7 +88,8 @@ public:
     // A store over a storage of the caller's; working directories and laid out versions go in `area`.
     static Result<Store> with(std::shared_ptr<Storage> storage, kal_dir area);
 
-    Result<Scope> scope(std::string_view name, const Rules& rules = {});
+    // `filter`: what the branches of this scope are given in place of some files (luban.xfs.work).
+    Result<Scope> scope(std::string_view name, const Rules& rules = {}, Filter filter = {});
     // Removes what no branch, kept version or working directory needs.
     Result<Collected> collect();
     Result<Usage> usage();
@@ -184,6 +189,9 @@ Result<Marks> marks_of(const Place& place) {
     if (!laid) return std::unexpected(laid.error());
     for (const auto& one : *laid)
         if (auto marked = mark_tree(history, one.tree, marks); !marked) return std::unexpected(marked.error());
+    const auto given = working_given(place);
+    if (!given) return std::unexpected(given.error());
+    marks.contents.insert(given->begin(), given->end());
     const auto bases = working_bases(place);
     if (!bases) return std::unexpected(bases.error());
     for (const auto& base : *bases)
@@ -331,13 +339,13 @@ Result<WorkingDirectory> Scope::derive(const Version& version, std::string_view 
     const auto name = encoded(branch);
     if (!name) return std::unexpected(name.error());
     const std::shared_lock adding {place_.history->adding()};
-    return WorkingDirectory::derive(place_, {name_, *name, version, rules_, hidden, carry_from, way});
+    return WorkingDirectory::derive(place_, {name_, *name, version, rules_, hidden, carry_from, way, filter_});
 }
 
 Result<WorkingDirectory> Scope::working(std::string_view branch, Directory held) {
     const auto name = encoded(branch);
     if (!name) return std::unexpected(name.error());
-    return WorkingDirectory::open(place_, name_, *name, std::move(held));
+    return WorkingDirectory::open(place_, name_, *name, std::move(held), filter_);
 }
 
 Result<std::vector<Change>> Scope::compare(const Version& before, const Version& after) {
@@ -369,9 +377,14 @@ Result<WrittenBack> Scope::write_back(const Version& version, kal_dir to, const 
     return xfs::write_back(*place_.history, to, {version, expected, rules_, "before/" + name_, known(), time});
 }
 
+Result<WrittenBack> Scope::write_back(const Version& version, WorkingDirectory& into, const Version& expected,
+                                      Time time) {
+    return into.write_back({version, expected, rules_, "before/" + name_, known(), time});
+}
+
 Result<Directory> Scope::freeze(const Version& version) {
     const std::shared_lock adding {place_.history->adding()};
-    return xfs::freeze(place_, version);
+    return xfs::freeze(place_, version, filter_);
 }
 
 Result<Version> Scope::version(const ContentId& id) { return place_.history->version(id); }
@@ -470,13 +483,14 @@ Result<Store> Store::with(std::shared_ptr<Storage> storage, kal_dir area) {
     return store;
 }
 
-Result<Scope> Store::scope(std::string_view name, const Rules& rules) {
+Result<Scope> Store::scope(std::string_view name, const Rules& rules, Filter filter) {
     const auto part = encoded(name);
     if (!part) return std::unexpected(part.error());
     Scope scope;
     scope.place_ = place_;
     scope.name_  = *part;
-    scope.rules_ = rules;
+    scope.rules_  = rules;
+    scope.filter_ = std::move(filter);
     // How much to keep is wanted when nobody has the scope in hand.
     const auto keep = std::to_string(rules.keep);
     const auto kept = place_.history->storage().read("rules/" + *part);

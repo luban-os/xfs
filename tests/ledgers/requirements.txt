@@ -86,6 +86,10 @@ XFS-COLLECT
 # a version can be laid out as a directory that is only read
 XFS-FROZEN
 
+# a branch may be given other contents for files the caller names: what it was given and did not touch is no
+# change, what it changed is turned back by the caller, and no other file is read for it
+XFS-GIVEN
+
 # a directory answered to as the FUSE protocol asks: what is read and written through requests is what
 # the directory holds, from several threads at once
 XFS-SERVE

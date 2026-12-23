@@ -125,8 +125,13 @@ ready <0|1>                  0 while it is being made or removed
 base <version>               what it is compared with
 pending <version|->          what a commit was about to move the branch to
 apart <time> <laid>          only of a branch kept apart: when it was made, and `frozen/<...>` it reads
+g <from> <length> <path>     a file that was given other contents: the name of what it was given from
 <list> <length> <item>       one line for each item
 ```
+
+A caller may give a branch other contents for files it names (`Store::scope`, with a filter). The branch is laid
+out with what the caller answers, so what a file was given from is nowhere the branch reaches, and before a change
+of such a file is compared or recorded the caller turns it back. Collecting keeps what files were given from.
 
 While somebody has the handle of a branch kept apart, the branch cannot be made again from the two. Who opens it
 then gives the handle back (`Scope::working`).
