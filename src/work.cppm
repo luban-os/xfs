@@ -91,7 +91,8 @@ public:
     // Names of the version this volume could not hold: they are not there, and count as unchanged.
     const std::vector<std::string>& unplaced() const;
 
-    Result<Changes> changes();      // at any time, without disturbing what runs in it
+    // At any time, without disturbing what runs in it. `since`: compared with that version, not with base().
+    Result<Changes> changes(const std::optional<Version>& since = std::nullopt);
     // Records what changed as a version and moves the branch to it. What writes into the directory
     // should be paused; one that does not hold still is said to be changing.
     Result<Committed> commit(std::string label);
@@ -500,7 +501,7 @@ struct WorkingDirectory::State {
     void expect(const Listing& version, const View& view, Cache& known) const;
     Result<void> carried(const View& view, const std::vector<std::string>& present, const Cache& index,
                          std::vector<Refused>& refused);
-    Result<std::vector<Change>> differences(const Listing& after) const;
+    Result<std::vector<Change>> differences(const ContentId& before, const Listing& after) const;
 };
 
 void WorkingDirectory::State::expect(const Listing& version, const View& view, Cache& known) const {
@@ -621,7 +622,7 @@ Result<WorkingDirectory::State::Collected> WorkingDirectory::State::collect(bool
     return out;
 }
 
-Result<std::vector<Change>> WorkingDirectory::State::differences(const Listing& after) const {
+Result<std::vector<Change>> WorkingDirectory::State::differences(const ContentId& before, const Listing& after) const {
     History& history = *place.history;
     std::map<ContentId, std::shared_ptr<const Tree>> made;
     const auto root = trees_of(after, [&made](const Tree& tree) -> Result<ContentId> {
@@ -638,7 +639,7 @@ Result<std::vector<Change>> WorkingDirectory::State::differences(const Listing& 
         failed = held.error();
         return nullptr;
     };
-    auto changes = compare(source, base.tree, *root);
+    auto changes = compare(source, before, *root);
     if (!changes) return std::unexpected(failed.value_or(Error{Cause::damaged, "a tree is missing"}));
     return std::move(*changes);
 }
@@ -947,12 +948,12 @@ const Version& WorkingDirectory::base() const { return state_->base; }
 Way WorkingDirectory::way() const { return state_->apart.laid.empty() ? Way::copy : Way::apart; }
 const std::vector<std::string>& WorkingDirectory::unplaced() const { return state_->lists.unplaced; }
 
-Result<Changes> WorkingDirectory::changes() {
+Result<Changes> WorkingDirectory::changes(const std::optional<Version>& since) {
     if (!state_) return fail(Cause::invalid, "the working directory was discarded");
     const std::lock_guard guard {state_->guard};
     auto collected = state_->collect(false);
     if (!collected) return std::unexpected(collected.error());
-    auto changes = state_->differences(collected->after);
+    auto changes = state_->differences(since ? since->tree : state_->base.tree, collected->after);
     if (!changes) return std::unexpected(changes.error());
     return Changes{std::move(*changes), std::move(collected->refused), std::move(collected->notes)};
 }
@@ -970,7 +971,7 @@ Result<Committed> WorkingDirectory::commit(std::string label) {
                                   "directory is kept; record it on another branch and merge");
     auto collected = state_->collect(true);
     if (!collected) return std::unexpected(collected.error());
-    auto changes = state_->differences(collected->after);
+    auto changes = state_->differences(state_->base.tree, collected->after);
     if (!changes) return std::unexpected(changes.error());
     Committed out {state_->base, std::move(*changes), std::move(collected->refused), std::move(collected->notes)};
     if (!out.changes.empty()) {

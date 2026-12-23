@@ -16,12 +16,17 @@ struct WrittenBack {
     std::vector<Note>        notes;
 };
 
+// Which time a written file is given. What was built from other contents must be older than it: the version's
+// own is right where nothing in the directory is newer than what comes, or all that was built comes with it.
+enum class Time : std::uint8_t { of_the_version, of_the_writing };
+
 struct WriteBack {
     Version     target;
     Version     expected;
     Rules       rules;
     std::string before_name;    // the branch that keeps what directories held
     Cache       known {};       // what is known of the directory's files: a saving
+    Time        time { Time::of_the_version };
 };
 
 // Writes into `to` what differs between `expected` and `target`; what is the same in both stays as it is
@@ -106,7 +111,7 @@ Result<void> nothing_else(kal_dir to, const Plan& p) {
     return {};
 }
 
-Result<void> stage(History& history, kal_dir to, const std::string& at, const Entry& entry) {
+Result<void> stage(History& history, kal_dir to, const std::string& at, const Entry& entry, Time time) {
     if (entry.kind == Kind::link) {
         const auto target = history.content_bytes(entry.content);
         if (!target) return std::unexpected(target.error());
@@ -123,7 +128,7 @@ Result<void> stage(History& history, kal_dir to, const std::string& at, const En
         if (*n == 0) break;
         if (auto written = file->write(std::span{piece}.first(*n)); !written) return written;
     }
-    if (volume_has(to, kal::fs::modified_time)) {
+    if (time == Time::of_the_version && volume_has(to, kal::fs::modified_time)) {
         if (auto timed = file->set_modified(entry.modified_ns); !timed) return timed;
     }
     if (entry.executable && volume_has(to, kal::fs::executable)) {
@@ -179,10 +184,10 @@ Result<void> set_aside(kal_dir to, const std::string& path, const std::string& a
 using Aside = std::vector<std::pair<std::string, std::string>>;
 
 Result<void> apply(History& history, kal_dir to, const std::string& staging, const Plan& p, const Listing& now,
-                   const Listing& target, const Cache& read, Aside& aside, WrittenBack& out) {
+                   const Listing& target, const Cache& read, Time time, Aside& aside, WrittenBack& out) {
     // All new contents first: a volume that is full says so before anything has changed.
     for (std::size_t i = 0; i < p.place.size(); ++i)
-        if (auto staged = stage(history, to, std::format("{}/new-{}", staging, i), target.at(p.place[i])); !staged)
+        if (auto staged = stage(history, to, std::format("{}/new-{}", staging, i), target.at(p.place[i]), time); !staged)
             return staged;
     std::set<std::string_view> replaced(p.remove.begin(), p.remove.end());
     const auto move_aside = [&](const std::string& path) {
@@ -218,7 +223,7 @@ Result<void> apply(History& history, kal_dir to, const std::string& staging, con
         out.written.push_back(p.place[i]);
     }
     for (const auto& path : p.time) {
-        if (!volume_has(to, kal::fs::modified_time)) break;
+        if (time == Time::of_the_writing || !volume_has(to, kal::fs::modified_time)) break;
         auto file = File::open(to, path, kal::fs::open::write);
         if (!file) return std::unexpected(file.error());
         if (auto timed = file->set_modified(target.at(path).modified_ns); !timed) return timed;
@@ -308,7 +313,7 @@ Result<WrittenBack> write_back(History& history, kal_dir to, const WriteBack& wh
     const auto staging = std::string{kStaging} + random_name();
     if (auto made = make_directory(to, staging); !made) return std::unexpected(made.error());
     Aside aside;
-    auto done = apply(history, to, staging, p, now->listing, *target, now->cache, aside, out);
+    auto done = apply(history, to, staging, p, now->listing, *target, now->cache, what.time, aside, out);
     if (!done) {
         auto error = done.error();
         if (put_back(to, aside)) static_cast<void>(remove_all(to, staging));

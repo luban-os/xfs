@@ -51,7 +51,7 @@ public:
     Result<std::vector<Change>> compare(const Version& before, const Version& after);
     Result<Merged> merge(const Version& base, const Version& ours, const Version& theirs, std::string label,
                          const Settled& settled = {});
-    Result<WrittenBack> write_back(const Version& version, kal_dir to, const Version& expected);
+    Result<WrittenBack> write_back(const Version& version, kal_dir to, const Version& expected, Time time = Time::of_the_version);
     Result<Directory> freeze(const Version& version);
 
     Result<Version> version(const ContentId& id);
@@ -61,7 +61,9 @@ public:
     // Fails when the branch is not at `from`; nothing for `from`: the branch is new.
     Result<void> move(std::string_view branch, const std::optional<Version>& from, const Version& to);
     Result<void> drop(std::string_view branch);    // the branch and its working directory
-    Result<void> keep(std::string_view name, const Version& version);    // collect() leaves it
+    // A version under a name of its own, which collect() leaves until it is released.
+    Result<void> keep(std::string_view name, const Version& version);
+    Result<std::optional<Version>> kept(std::string_view name);
     Result<void> release(std::string_view name);
     // The bytes of the contents an entry names, a piece at a time.
     Result<std::unique_ptr<Source>> content(const ContentId& id);
@@ -356,9 +358,9 @@ Result<Merged> Scope::merge(const Version& base, const Version& ours, const Vers
     return Merged{std::move(*version), std::move(merged->conflicts)};
 }
 
-Result<WrittenBack> Scope::write_back(const Version& version, kal_dir to, const Version& expected) {
+Result<WrittenBack> Scope::write_back(const Version& version, kal_dir to, const Version& expected, Time time) {
     const std::shared_lock adding {place_.history->adding()};
-    return xfs::write_back(*place_.history, to, {version, expected, rules_, "before/" + name_, known()});
+    return xfs::write_back(*place_.history, to, {version, expected, rules_, "before/" + name_, known(), time});
 }
 
 Result<Directory> Scope::freeze(const Version& version) {
@@ -433,6 +435,15 @@ Result<void> Scope::keep(std::string_view name, const Version& version) {
     // Only what is still there can be kept.
     if (auto there = place_.history->version(version.id); !there) return std::unexpected(there.error());
     return place_.history->storage().write(under("kept", name), version.id.text());
+}
+
+Result<std::optional<Version>> Scope::kept(std::string_view name) {
+    const auto id = place_.history->head(under("kept", name));
+    if (!id) return std::unexpected(id.error());
+    if (!*id) return std::nullopt;
+    auto version = place_.history->version(**id);
+    if (!version) return std::unexpected(version.error());
+    return std::optional{std::move(*version)};
 }
 
 Result<void> Scope::release(std::string_view name) { return place_.history->storage().erase(under("kept", name)); }

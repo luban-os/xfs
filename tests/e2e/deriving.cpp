@@ -116,6 +116,12 @@ E2E Xfs__WhatChangedIsListedAndCommitted{"Xfs.WhatChangedIsListedAndCommitted", 
         expect(said(must(scope.compare(version, committed.version))) == expected);
         expect(must(scope.head("agent")) == std::optional{committed.version});
         expect(must(work.changes()).changes.empty());
+        // What was committed is a change since the version before it, with what was not.
+        expect(said(must(work.changes(version)).changes) == expected);
+        write(at, "src/new.cpp", "newer\n");
+        write(at, "later", "l\n");
+        expect(said(must(work.changes()).changes) == Lines{"added later", "changed src/new.cpp"});
+        expect(eq(must(work.changes(version)).changes.size(), expected.size() + 1));
         // The directory it was recorded from is as it was.
         expect(eq(said(shape(w.project.get())), said(before)));
     }

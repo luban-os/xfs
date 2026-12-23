@@ -311,6 +311,26 @@ E2E Xfs__AWritingLeavesWhatItDoesNotConcern{"Xfs.AWritingLeavesWhatItDoesNotConc
     expect(eq(read(at, "e/mine"), std::string{"kept"}) && eq(read(at, "changed"), std::string{"old"}));
 }};
 
+// What was built there from the old contents must be older than the new: the time of the writing says so.
+E2E Xfs__AWritingMaySayWhenItWasDone{"Xfs.AWritingMaySayWhenItWasDone", tag{"write-back"}, clause{"XFS-WRITE-BACK"}, [] {
+    World w;
+    const auto at = w.project.get();
+    if (!volume_has(at, kal::fs::modified_time)) skip("this volume records no time of a change");
+    write(at, "a", "old");
+    write(at, "same", "same");
+    set_time(at, "same", 1'000'000'000);
+    const auto before = w.record();
+    auto work = must(w.scope.derive(before, "agent"));
+    write(work.directory(), "a", "new");
+    set_time(work.directory(), "a", 2'000'000'000);
+    set_time(work.directory(), "same", 2'000'000'000);
+    const auto next = must(work.commit("run")).version;
+    write(at, "built", "from the old");
+    must(w.scope.write_back(next, at, before, xfs::Time::of_the_writing));
+    expect(eq(read(at, "a"), std::string{"new"}) && ge(node(at, "a").modified, node(at, "built").modified));
+    expect(eq(node(at, "same").modified, std::int64_t{1'000'000'000}));
+}};
+
 // Taking one name of a file away changes what the volume says of its other names: they are not taken for
 // changed by another.
 E2E Xfs__AWritingTakesAwayBothNamesOfAFile{"Xfs.AWritingTakesAwayBothNamesOfAFile", tag{"write-back"},
@@ -399,6 +419,7 @@ E2E Xfs__CollectingLeavesWhatIsNeededAndSaysWhatIsUsed{"Xfs.CollectingLeavesWhat
     expect(must(w.store.collect()).versions == xfs::Amount{});
 
     must(w.scope.keep("release", first));
+    expect(must(w.scope.kept("release")) == first && !must(w.scope.kept("another")));
     // A copy: a branch kept apart reads a laid out tree, which stays with it.
     auto work = must(w.scope.derive(third, "agent", {}, std::nullopt, xfs::Way::copy));
     static_cast<void>(must(w.scope.freeze(second)));
