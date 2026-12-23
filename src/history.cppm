@@ -158,9 +158,15 @@ Result<std::string> all_of(Source& source) {
     }
 }
 
+// What a name says is there and is not is damage; any other failure to read it is what it says it is.
+Error unread(const ContentId& id, const Error& why) {
+    if (why.cause != Cause::not_found) return {why.cause, "reading " + id.text() + ": " + why.what};
+    return {Cause::damaged, "the store lacks " + id.text() + ": " + why.what};
+}
+
 Result<std::string> record_of(Storage& storage, Shelf shelf, const ContentId& id) {
     auto source = storage.get(shelf, id);
-    if (!source) return std::unexpected(Error{Cause::damaged, "the store lacks " + id.text() + ": " + source.error().what});
+    if (!source) return std::unexpected(unread(id, source.error()));
     Checked checked {std::move(*source), id};
     return all_of(checked);
 }
@@ -296,7 +302,7 @@ Result<Version> History::put_version(const ContentId& tree, std::vector<ContentI
 
 Result<std::unique_ptr<Source>> History::content(const ContentId& id) {
     auto source = storage_->get(Shelf::contents, id);
-    if (!source) return std::unexpected(Error{Cause::damaged, "the store lacks " + id.text() + ": " + source.error().what});
+    if (!source) return std::unexpected(unread(id, source.error()));
     return std::make_unique<Checked>(std::move(*source), id);
 }
 

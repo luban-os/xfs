@@ -362,3 +362,70 @@ UTest Xfs__CollectingWaitsForWhatIsBeingAdded{"Xfs.CollectingWaitsForWhatIsBeing
     auto directory = must(scope.freeze(recorded));
     expect(read(directory.get(), "file") == std::string{"what only the version being made holds"});
 }};
+
+namespace {
+
+// A storage that does `reading` when contents are first asked for: a writing back reads them after it
+// has looked at the directory and before it changes it.
+class Reading final : public xfs::Storage {
+public:
+    std::shared_ptr<xfs::Storage> real = xfs::memory_storage();
+    std::function<void()>         reading;
+    int                           allowed { 1'000'000 };    // contents that may still be read
+
+    xfs::Result<xfs::Stored> put(Shelf shelf, xfs::Source& source, const xfs::Meta& meta) override {
+        return real->put(shelf, source, meta);
+    }
+    xfs::Result<std::unique_ptr<xfs::Source>> get(Shelf shelf, const xfs::ContentId& id) override {
+        if (shelf == Shelf::contents) {
+            if (reading) std::exchange(reading, nullptr)();
+            if (allowed-- <= 0) return xfs::fail(xfs::Cause::no_space, "no room");
+        }
+        return real->get(shelf, id);
+    }
+    xfs::Result<std::optional<std::uint64_t>> size(Shelf shelf, const xfs::ContentId& id) override { return real->size(shelf, id); }
+    xfs::Result<std::vector<xfs::ContentId>> list(Shelf shelf) override { return real->list(shelf); }
+    xfs::Result<void> remove(Shelf shelf, const xfs::ContentId& id) override { return real->remove(shelf, id); }
+    xfs::Result<std::optional<std::string>> read(std::string_view name) override { return real->read(name); }
+    xfs::Result<void> write(std::string_view name, std::string_view value) override { return real->write(name, value); }
+    xfs::Result<void> erase(std::string_view name) override { return real->erase(name); }
+    xfs::Result<std::vector<std::string>> names(std::string_view under) override { return real->names(under); }
+};
+
+}  // namespace
+
+UTest Xfs__AWritingThatFailsLeavesEveryName{"Xfs.AWritingThatFailsLeavesEveryName", tag{"writeback"}, clause{"XFS-WRITE-BACK"}, [] {
+    const auto area    = scratch("failing-store");
+    const auto project = scratch("failing");
+    const auto storage = std::make_shared<Reading>();
+    auto store = must(xfs::Store::with(storage, area.get()));
+    auto scope = must(store.scope("p"));
+    write(project.get(), "a", "a before");
+    write(project.get(), "d/b", "b before");
+    write(project.get(), "gone", "to be removed");
+    const auto before = must(scope.record(project.get(), "before")).version;
+    write(project.get(), "a", "a after, longer");
+    write(project.get(), "d/b", "b after, longer");
+    write(project.get(), "new", "new");
+    remove(project.get(), "gone");
+    const auto after = must(scope.record(project.get(), "after")).version;
+    must(scope.write_back(before, project.get(), after));
+    const auto was = shape(project.get());
+
+    // The volume has no room for the second of the new contents: nothing has changed.
+    storage->allowed = 1;
+    const auto full = scope.write_back(after, project.get(), before);
+    expect(fatal(!full.has_value()));
+    expect(full.error().cause == xfs::Cause::no_space) << full.error().what;
+    expect(shape(project.get()) == was) << said(shape(project.get()));
+
+    // Somebody writes a file after it was looked at: it stays as they wrote it, and no name is missing.
+    storage->allowed = 1'000'000;
+    storage->reading = [&] { write(project.get(), "d/b", "written by somebody meanwhile"); };
+    const auto moved = scope.write_back(after, project.get(), before);
+    expect(fatal(!moved.has_value()));
+    expect(moved.error().cause == xfs::Cause::moved) << moved.error().what;
+    expect(read(project.get(), "d/b") == std::string{"written by somebody meanwhile"});
+    expect(there(project.get(), "a"));
+    for (const auto& [path, what] : shape(project.get())) expect(!path.starts_with(".xfs-writing")) << path;
+}};

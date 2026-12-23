@@ -164,16 +164,29 @@ Result<void> set_aside(kal_dir to, const std::string& path, const std::string& a
     return fail(Cause::moved, path + " changed while the directory was being written: record it again and merge");
 }
 
+// The names moved out of the way so far, and where each went.
+using Aside = std::vector<std::pair<std::string, std::string>>;
+
 Result<void> apply(History& history, kal_dir to, const std::string& staging, const Plan& p, const Listing& now,
-                   const Listing& target, const Cache& read, WrittenBack& out) {
+                   const Listing& target, const Cache& read, Aside& aside, WrittenBack& out) {
     // All new contents first: a volume that is full says so before anything has changed.
     for (std::size_t i = 0; i < p.place.size(); ++i)
         if (auto staged = stage(history, to, std::format("{}/new-{}", staging, i), target.at(p.place[i])); !staged)
             return staged;
-    for (std::size_t i = 0; i < p.remove.size(); ++i) {
-        if (auto aside = set_aside(to, p.remove[i], std::format("{}/old-{}", staging, i), read, now); !aside)
-            return aside;
-        if (!target.contains(p.remove[i])) out.removed.push_back(p.remove[i]);
+    std::set<std::string_view> replaced(p.remove.begin(), p.remove.end());
+    const auto move_aside = [&](const std::string& path) {
+        const auto where = std::format("{}/old-{}", staging, aside.size());
+        auto moved = set_aside(to, path, where, read, now);
+        if (moved) aside.emplace_back(path, where);
+        return moved;
+    };
+    // What goes and gets no successor first; a file that is replaced, only when its successor is put
+    // there, so that its name is away for no longer than that.
+    const std::set<std::string_view> placing(p.place.begin(), p.place.end());
+    for (const auto& path : p.remove) {
+        if (placing.contains(path)) continue;
+        if (auto moved = move_aside(path); !moved) return moved;
+        if (!target.contains(path)) out.removed.push_back(path);
     }
     for (const auto& path : p.emptied) {
         if (auto removed = remove_name(to, path); !removed) return removed;
@@ -184,6 +197,8 @@ Result<void> apply(History& history, kal_dir to, const std::string& staging, con
         out.written.push_back(path);
     }
     for (std::size_t i = 0; i < p.place.size(); ++i) {
+        if (replaced.contains(p.place[i]))
+            if (auto moved = move_aside(p.place[i]); !moved) return moved;
         const auto there = look(to, p.place[i]);
         if (!there) return std::unexpected(there.error());
         if (there->node != Node::absent)
@@ -199,6 +214,20 @@ Result<void> apply(History& history, kal_dir to, const std::string& staging, con
         out.written.push_back(path);
     }
     return {};
+}
+
+// After a writing that failed: what was moved aside and has no successor goes back. False when something
+// could not, and is still where it was put.
+bool put_back(kal_dir to, const Aside& aside) {
+    bool whole = true;
+    for (const auto& [path, where] : std::views::reverse(aside)) {
+        const auto there = look(to, path);
+        if (there && there->node != Node::absent) continue;    // its successor is there
+        const auto slash = path.rfind('/');
+        if (slash != path.npos && !make_directories(to, path.substr(0, slash))) whole = false;
+        else if (!rename_name(to, where, to, path)) whole = false;
+    }
+    return whole;
 }
 
 }  // namespace
@@ -254,9 +283,16 @@ Result<WrittenBack> write_back(History& history, kal_dir to, const WriteBack& wh
     if (auto clear = nothing_else(to, p); !clear) return std::unexpected(clear.error());
     const auto staging = std::string{kStaging} + random_name();
     if (auto made = make_directory(to, staging); !made) return std::unexpected(made.error());
-    auto done = apply(history, to, staging, p, now->listing, *target, now->cache, out);
+    Aside aside;
+    auto done = apply(history, to, staging, p, now->listing, *target, now->cache, aside, out);
+    if (!done) {
+        auto error = done.error();
+        if (put_back(to, aside)) static_cast<void>(remove_all(to, staging));
+        else error.what += "; some of what was there is still in " + staging;
+        error.what += "; the directory as it was is the version " + out.before.id.text();
+        return std::unexpected(std::move(error));
+    }
     auto cleared = remove_all(to, staging);
-    if (!done) return std::unexpected(done.error());
     if (!cleared) return std::unexpected(cleared.error());
     return out;
 }
