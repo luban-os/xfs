@@ -2,9 +2,9 @@
 
 The versions of a directory: record what it holds, branch it, see what changed, merge it back.
 
-A part of [Luban OS](https://github.com/luban-os/luban), where every agent works on a branch of its own and
-your directory stays as it is until you take the changes. C++23 module libraries over
-[openkal](https://github.com/openkal-org/openkal): one image runs on Linux, macOS and Windows.
+A part of [Luban OS](https://github.com/luban-os/luban), where an agent works on a branch and your directory stays as it
+is until you take the changes. C++23 modules over [openkal](https://github.com/openkal-org/openkal): one image runs on
+Linux, macOS and Windows.
 
 > **Status: in development.** Interfaces may change.
 
@@ -17,25 +17,23 @@ auto done  = work->commit("the task");
 scope->write_back(done->version, project_directory, first->version);
 ```
 
-| Package | What it does |
+| Package | What it holds |
 |---|---|
-| `luban.xfs` | records a directory, also one in use; branches it, a large one without a copy where the environment keeps changes apart; lists, commits and merges changes; writes a version back; collects what nothing needs |
-| `luban.xfs-serve` (`modules/serve`) | answers FUSE requests about a directory, as bytes |
-| `luban.xfs-names` (`modules/names`) | opens what has a name in a directory others write into, and never through a link |
-
-Every failure is a `std::expected` that says what happened and where. The format of the store is in
-[docs/store.md](docs/store.md), measured costs in [docs/measurements.md](docs/measurements.md).
+| `luban.xfs` | recording, branches, changes, merging, writing back, and collecting what nothing needs |
+| `luban.xfs-serve` (`modules/serve`) | answers to FUSE requests about a directory, as bytes |
+| `luban.xfs-names` (`modules/names`) | opening what has a name in a directory others write into, never through a link |
 
 ## What it is not
 
-- Not a file system on a disk: it sees no read or write, it compares before and after.
+- Not a file system on a disk: it sees no read or write, it compares before and after. It is not Linux's XFS.
 - Not a judge: who may see what, and when to record, is decided by whoever uses it.
-- Not a replacement of git (git works in a branch and notices nothing), and not Linux's XFS.
+- Not a replacement of git, which works in a branch and notices nothing.
+- Not a backup: owners, permissions but the right to execute, extended attributes, sockets, pipes and hard-link
+  relations are not held.
 
-## What it does not hold
+## Documents
 
-Owners, permissions but the right to execute, extended attributes, sockets, pipes and hard-link relations. Where a
-volume tells no time of its own of a change, a rewrite that keeps a file's size and restores its time is not seen.
+[Architecture](docs/architecture.md) | [the store's format](docs/store.md) | [measured costs](docs/measurements.md)
 
 ## Build and test
 
