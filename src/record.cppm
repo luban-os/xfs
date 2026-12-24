@@ -260,12 +260,19 @@ Result<bool> still(History& history, kal_dir directory, const Look& look_, const
 
 void note_shared(const Scanned& found, std::vector<Note>& notes) {
     std::map<std::array<std::uint64_t, 2>, std::string_view> first;
+    std::optional<Note> one;    // for all of them: a directory of built files has thousands
+    std::size_t         more = 0;
     for (const auto& [path, seen] : found) {
         if (seen.aside || seen.info.node != Node::file || !seen.info.identified) continue;
         const auto [at, added] = first.try_emplace(seen.info.identity, path);
-        if (!added)
-            notes.push_back({path, std::format("another name of {}: that they are one file is not recorded", at->second)});
+        if (added) continue;
+        if (one) ++more;
+        else one = Note{path, std::format("another name of {}", at->second)};
     }
+    if (!one) return;
+    if (more) one->what += std::format(", and {} more like it", more);
+    one->what += ": that they are one file is not recorded";
+    notes.push_back(std::move(*one));
 }
 
 }  // namespace

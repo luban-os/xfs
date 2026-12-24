@@ -158,6 +158,10 @@ E2E Xfs__WhatIsNotRecordedIsSaid{"Xfs.WhatIsNotRecordedIsSaid", tag{"record"}, c
     expect(fatal(record.notes.size() == 1));
     expect(eq(record.notes[0].path, std::string{"two"}));
     expect(record.notes[0].what.find("another name of one") != std::string::npos);
+    // One line for all of them, however many there are.
+    must_ok(kal_fs_hard_link(project.get(), "one", 3, project.get(), "zwei", 4), "a third name");
+    const auto more = must(scope.record(project.get(), "again"));
+    expect(eq(more.notes.size(), 1uz) && more.notes[0].what.contains("1 more like it")) << more.notes[0].what;
 }};
 
 E2E Xfs__RulesSayWhatIsRecorded{"Xfs.RulesSayWhatIsRecorded", tag{"record"}, clause{"XFS-RECORD-RULES"}, [] {
