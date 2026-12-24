@@ -9,6 +9,9 @@
   it and sees no read or write. Never import `subos`, `mvm`, `ohal` or `luban`: luban puts them together.
 - **Never lose a file.** What is about to be replaced is recorded first; contents, trees and versions reach the
   disk before a branch moves.
+- **No way out.** Others write in the directories xfs reads and writes, while it does: a name beneath one is reached
+  by `luban.xfs.files` or `luban.xfs.names`, from directory to directory and never through a link. `trusted()` is for
+  the store's own directory, and for a name somebody says.
 - **Two ways, one result.** What a system can do quickly and a copy does everywhere pass the same tests.
 
 ## Code

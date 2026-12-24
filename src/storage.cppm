@@ -57,7 +57,7 @@ public:
 
     // Gives contents a name in a directory without copying them. False when this store cannot, or
     // what it keeps does not say that time and right to execute.
-    virtual Result<bool> link(const ContentId& id, kal_dir into, std::string_view name, std::int64_t modified_ns,
+    virtual Result<bool> link(const ContentId& id, const Base& into, std::string_view name, std::int64_t modified_ns,
                               bool executable);
 };
 
@@ -155,7 +155,7 @@ private:
 
 }  // namespace
 
-Result<bool> Storage::link(const ContentId&, kal_dir, std::string_view, std::int64_t, bool) { return false; }
+Result<bool> Storage::link(const ContentId&, const Base&, std::string_view, std::int64_t, bool) { return false; }
 void Storage::distrust(Shelf, const ContentId&) {}
 Result<void> Storage::settle() { return {}; }
 Result<void> Storage::compact() { return {}; }

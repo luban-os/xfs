@@ -16,7 +16,7 @@ class Packs {
 public:
     // Those in `packs/` beneath `root`, which stays the caller's and must outlive this; new ones are
     // made by way of `tmp/`. A file that is not a whole pack holds nothing, until compact() removes it.
-    static Result<std::unique_ptr<Packs>> load(kal_dir root);
+    static Result<std::unique_ptr<Packs>> load(const Base& root);
     ~Packs();
 
     // Appends an object to the pack being written, if it is not held. It can be read at once.
@@ -189,7 +189,7 @@ Result<std::optional<Read>> read_pack(const File& file, const std::string& name)
 }  // namespace
 
 struct Packs::Impl {
-    kal_dir root {};
+    Base root {kal_dir{}};
     mutable std::mutex lock;    // everything below
     std::array<std::map<ContentId, Where>, 3> at;
     std::vector<std::shared_ptr<Pack>> packs;      // whole and named
@@ -367,7 +367,7 @@ struct Packs::Impl {
 Packs::Packs(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 Packs::~Packs() = default;
 
-Result<std::unique_ptr<Packs>> Packs::load(kal_dir root) {
+Result<std::unique_ptr<Packs>> Packs::load(const Base& root) {
     auto impl = std::make_unique<Impl>();
     impl->root = root;
     if (auto made = make_directories(root, "packs"); !made) return std::unexpected(made.error());

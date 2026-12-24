@@ -86,6 +86,10 @@ XFS-COLLECT
 # a version can be laid out as a directory that is only read
 XFS-FROZEN
 
+# whoever else writes in a directory and puts a link where a directory or a file was, at any time: nothing outside is
+# read, written or removed
+XFS-NO-WAY-OUT
+
 # a branch may be given other contents for files the caller names: what it was given and did not touch is no
 # change, what it changed is turned back by the caller, and no other file is read for it
 XFS-GIVEN

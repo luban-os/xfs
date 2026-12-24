@@ -8,7 +8,7 @@ license     = "Apache-2.0"
 repo        = "https://github.com/luban-os/xfs"
 
 [workspace]
-members = ["modules/serve"]
+members = ["modules/names", "modules/serve"]
 
 [workspace.package]
 mcpp = ">=2026.12.13.1"
@@ -32,6 +32,7 @@ discover = ["tests/**/*.cpp", "!tests/support/**"]
 [dependencies]
 # 0.27.4: a directory whose changes are kept apart, and when a node was changed.
 mcpplibs.openkal = ">=0.27.4, <0.28.0"
+luban.xfs-names  = { path = "modules/names" }
 
 [target.linux.dependencies]
 mcpplibs.openkal-linux = ">=0.28.7, <0.29.0"

@@ -217,7 +217,7 @@ Result<Amount> sweep(Storage& storage, Shelf shelf, const std::set<ContentId>& k
 // Laid out trees are made again when asked for, and their second names hold contents. Those a branch
 // reads stay as they are.
 Result<void> clear_laid(const Place& place) {
-    const kal_dir area = place.area->get();
+    const Base area = place.at();
     const auto there = look(area, "frozen");
     if (!there) return std::unexpected(there.error());
     if (there->node != Node::directory) return {};
@@ -428,13 +428,13 @@ Result<void> Scope::drop(std::string_view branch) {
     const auto name = encoded(branch);
     if (!name) return std::unexpected(name.error());
     const auto at = "work/" + name_ + "/" + *name;
-    const auto info = look(place_.area->get(), at);
+    const auto info = look(place_.at(), at);
     if (!info) return std::unexpected(info.error());
     if (info->node == Node::directory) {
         // Refused while it is open: opening takes its lock.
         std::optional<File> held;
         if (volume_has(place_.area->get(), kal::fs::locks)) {
-            auto lock = File::open(place_.area->get(), at + "/lock",
+            auto lock = File::open(place_.at(), at + "/lock",
                                    kal::fs::open::read | kal::fs::open::write | kal::fs::open::create);
             if (!lock) return std::unexpected(lock.error());
             if (kal::fs::lock_range(lock->get(), 0, 0, kal::fs::lock::exclusive) != kal_ok)
@@ -544,11 +544,12 @@ Result<Usage> Store::usage() {
     const auto packing = storage.packing();
     if (!packing) return std::unexpected(packing.error());
     out.packs = {packing->files, packing->bytes};
+    // Whoever works in a branch may be writing while its files are counted.
     const kal_dir area = place_.area->get();
     const auto frozen = files_beneath(area, "frozen");
     if (!frozen) return std::unexpected(frozen.error());
     out.frozen = *frozen;
-    const auto working = working_directories(area);
+    const auto working = working_directories(place_.at());
     if (!working) return std::unexpected(working.error());
     for (const auto& [scope, branch] : *working) {
         // Of a copy the files; of a branch kept apart all that the environment keeps for it, however it

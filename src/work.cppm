@@ -81,6 +81,8 @@ struct GivenFile {
 struct Place {
     std::shared_ptr<History>         history;
     std::shared_ptr<const Directory> area;    // `work/` and `frozen/` are made here
+    // Nobody else writes in it. Whoever works in a branch does so beneath a directory of it, which is opened by its handle.
+    Base at() const { return trusted(area->get()); }
 };
 
 // What a working directory is made from.
@@ -135,7 +137,7 @@ private:
 };
 
 // The directories of the store's working directories, as `scope/branch`, encoded.
-Result<std::vector<std::pair<std::string, std::string>>> working_directories(kal_dir area);
+Result<std::vector<std::pair<std::string, std::string>>> working_directories(const Base& area);
 // The versions they stand on, for what collects.
 Result<std::vector<ContentId>> working_bases(const Place& place);
 
@@ -310,7 +312,7 @@ struct Placed {
 
 // A file of a version written into a directory, or given a second name there. It is not waited for: what
 // is laid out can be laid again from what the store holds.
-Result<std::optional<Cached>> place_file(History& history, kal_dir into, const std::string& path, const Entry& entry,
+Result<std::optional<Cached>> place_file(History& history, const Base& into, const std::string& path, const Entry& entry,
                                          bool linked) {
     if (linked) {
         const auto named = history.storage().link(entry.content, into, path, entry.modified_ns, entry.executable);
@@ -328,10 +330,10 @@ Result<std::optional<Cached>> place_file(History& history, kal_dir into, const s
         if (*n == 0) break;
         if (auto written = file->write(std::span{piece}.first(*n)); !written) return std::unexpected(written.error());
     }
-    if (volume_has(into, kal::fs::modified_time)) {
+    if (volume_has(into.directory, kal::fs::modified_time)) {
         if (auto timed = file->set_modified(entry.modified_ns); !timed) return std::unexpected(timed.error());
     }
-    if (entry.executable && volume_has(into, kal::fs::executable)) {
+    if (entry.executable && volume_has(into.directory, kal::fs::executable)) {
         if (auto marked = set_executable(into, path, true); !marked) return std::unexpected(marked.error());
     }
     const auto info = file->info();
@@ -349,13 +351,13 @@ std::string folded(std::string_view path) {
     return out;
 }
 
-// Lays out what `wanted` takes of a listing in an empty directory. A name the volume cannot hold
-// beside another is left out and said.
-Result<Placed> lay_out(History& history, const Listing& listing, kal_dir into,
+// Lays out what `wanted` takes of a listing in an empty directory that nobody else has yet. A name the volume
+// cannot hold beside another is left out and said.
+Result<Placed> lay_out(History& history, const Listing& listing, const Base& into,
                        const std::function<bool(const std::string&, Kind)>& wanted, bool linked) {
     Placed out;
-    const bool fold  = !volume_has(into, kal::fs::case_sensitive);
-    const bool links = volume_has(into, kal::fs::make_links);
+    const bool fold  = !volume_has(into.directory, kal::fs::case_sensitive);
+    const bool links = volume_has(into.directory, kal::fs::make_links);
     std::set<std::string> names, missing;
     std::vector<std::pair<const std::string*, const Entry*>> files;
     for (const auto& [path, entry] : listing) {
@@ -410,7 +412,7 @@ Result<Placed> lay_out(History& history, const Listing& listing, kal_dir into,
 
 // A tree laid out before the store was last opened was never waited for: what a loss of power cut short or
 // lost is laid again.
-Result<void> make_whole(History& history, const Listing& listing, kal_dir into) {
+Result<void> make_whole(History& history, const Listing& listing, const Base& into) {
     for (const auto& [path, entry] : listing) {
         const auto info = look(into, path);
         if (!info) return std::unexpected(info.error());
@@ -433,8 +435,8 @@ Result<void> make_whole(History& history, const Listing& listing, kal_dir into) 
     return {};
 }
 
-// The carried names of a directory, copied into another. They go past the store: it never holds them.
-Result<void> carry_over(kal_dir from, kal_dir into, const View& view, Cache& index) {
+// The carried names of a directory, copied into another that nobody else has yet. They go past the store: it never holds them.
+Result<void> carry_over(kal_dir from, const Base& into, const View& view, Cache& index) {
     const Classify choose = [&](std::string_view path, Node node) {
         const auto standing = view.of(path, node == Node::directory);
         if (standing == Standing::skipped || standing == Standing::unseen) return Take::ignore;
@@ -444,7 +446,8 @@ Result<void> carry_over(kal_dir from, kal_dir into, const View& view, Cache& ind
     while (!todo.empty()) {
         const auto at = std::move(todo.back());
         todo.pop_back();
-        const auto names = list(from, at);
+        const auto in    = open_directory(from, at);
+        const auto names = in ? list(*in, at) : Result<Names>{std::unexpected(in.error())};
         if (!names) return std::unexpected(names.error());
         for (const auto& [name, info] : *names) {
             const auto path = at.empty() ? name : at + "/" + name;
@@ -458,7 +461,7 @@ Result<void> carry_over(kal_dir from, kal_dir into, const View& view, Cache& ind
             if (slash != path.npos) {
                 if (auto made = make_directories(into, path.substr(0, slash)); !made) return std::unexpected(made.error());
             }
-            auto source = File::open(from, path, kal::fs::open::read);
+            auto source = File::open(in->get(), name, kal::fs::open::read);
             if (!source) return std::unexpected(source.error());
             auto target = File::open(into, path, kal::fs::open::write | kal::fs::open::create | kal::fs::open::truncate);
             if (!target) return std::unexpected(target.error());
@@ -471,10 +474,10 @@ Result<void> carry_over(kal_dir from, kal_dir into, const View& view, Cache& ind
                 hash.update(std::span{piece}.first(*n));
                 if (auto written = target->write(std::span{piece}.first(*n)); !written) return written;
             }
-            if (volume_has(into, kal::fs::modified_time)) {
+            if (volume_has(into.directory, kal::fs::modified_time)) {
                 if (auto timed = target->set_modified(info.modified_ns); !timed) return timed;
             }
-            if (info.executable && volume_has(into, kal::fs::executable)) {
+            if (info.executable && volume_has(into.directory, kal::fs::executable)) {
                 if (auto marked = set_executable(into, path, true); !marked) return marked;
             }
             const auto written = target->info();
@@ -492,7 +495,7 @@ std::string branch_name(const std::string& scope, const std::string& branch) {
     return "scopes/" + scope + "/" + branch;
 }
 
-Result<std::optional<Stored_>> read_state(kal_dir area, const std::string& at) {
+Result<std::optional<Stored_>> read_state(const Base& area, const std::string& at) {
     for (const auto* file : {"/state", "/state.new"}) {
         const auto info = look(area, at + file);
         if (!info) return std::unexpected(info.error());
@@ -505,15 +508,15 @@ Result<std::optional<Stored_>> read_state(kal_dir area, const std::string& at) {
 }
 
 // `durable` false only for the word that a directory is being made: one lost or cut short reads as none.
-Result<void> write_state(kal_dir area, const std::string& at, const Stored_& state, bool durable = true) {
+Result<void> write_state(const Base& area, const std::string& at, const Stored_& state, bool durable = true) {
     if (auto written = write_text(area, at + "/state.new", encode_state(state), durable); !written) return written;
     return rename_name(area, at + "/state.new", area, at + "/state");
 }
 
-Result<File> hold(kal_dir area, const std::string& at) {
+Result<File> hold(const Base& area, const std::string& at) {
     auto lock = File::open(area, at + "/lock", kal::fs::open::read | kal::fs::open::write | kal::fs::open::create);
     if (!lock) return lock;
-    if (volume_has(area, kal::fs::locks)
+    if (volume_has(area.directory, kal::fs::locks)
         && kal::fs::lock_range(lock->get(), 0, 0, kal::fs::lock::exclusive) != kal_ok)
         return fail(Cause::busy, "the branch's working directory is open already");
     return lock;
@@ -590,14 +593,14 @@ struct WorkingDirectory::State {
     std::string at() const { return home(scope, branch); }
 
     Result<void> save(const ContentId& pending = {}) {
-        return write_state(place.area->get(), at(), {base.id, pending, true, lists, apart, given});
+        return write_state(place.at(), at(), {base.id, pending, true, lists, apart, given});
     }
 
     Result<Cache> index() const {
-        const auto info = look(place.area->get(), at() + "/index");
+        const auto info = look(place.at(), at() + "/index");
         if (!info) return std::unexpected(info.error());
         if (info->node != Node::file) return Cache{};
-        const auto bytes = read_text(place.area->get(), at() + "/index");
+        const auto bytes = read_text(place.at(), at() + "/index");
         if (!bytes) return std::unexpected(bytes.error());
         auto cache = decode_cache(*bytes);
         if (apart.laid.empty()) return cache;
@@ -660,6 +663,10 @@ Result<void> WorkingDirectory::State::carried(const View& view, const std::vecto
             continue;
         }
         auto file = File::open(files.get(), path, kal::fs::open::read);
+        if (!file && (file.error().cause == Cause::not_found || file.error().cause == Cause::exists)) {
+            refused.push_back({path, Why::carried});    // no file any more
+            continue;
+        }
         if (!file) return std::unexpected(file.error());
         ContentHash hash;
         std::vector<std::byte> piece(1 << 16);
@@ -757,7 +764,7 @@ Result<void> WorkingDirectory::State::take_back(Listing& after, const Listing& b
         const auto& other = stands_on(all, is->second.content);
         const auto held = keep ? history.content_bytes(is->second.content) : read_text(files.get(), path);
         if (!held) {
-            if (held.error().cause == Cause::not_found) continue;    // gone since it was looked at
+            if (held.error().cause == Cause::not_found || held.error().cause == Cause::exists) continue;    // gone since it was looked at
             return std::unexpected(held.error());
         }
         const auto was_given = history.content_bytes(other.as), began = history.content_bytes(other.from);
@@ -871,7 +878,7 @@ namespace {
 // The name beneath `area` of a tree laid out under frozen/: all of it, or what `wanted` takes, which `what`
 // tells from anything else that may be wanted of a tree. Whole or not there; one laid out before the store
 // was opened is made whole first. Fails as unsupported where the volume cannot hold all of it.
-Result<std::string> lay_frozen(History& history, kal_dir area, const ContentId& tree, const Wanted& wanted,
+Result<std::string> lay_frozen(History& history, const Base& area, const ContentId& tree, const Wanted& wanted,
                                const std::string& what = {}) {
     const std::lock_guard one {history.laying_out()};
     const auto asked = tree.text() + what;
@@ -900,7 +907,7 @@ Result<std::string> lay_frozen(History& history, kal_dir area, const ContentId& 
         }
         const auto held = open_directory(area, at);
         if (!held) return std::unexpected(held.error());
-        if (auto whole = make_whole(history, *listing, held->get()); !whole) return std::unexpected(whole.error());
+        if (auto whole = make_whole(history, *listing, trusted(held->get())); !whole) return std::unexpected(whole.error());
     } else {
         const auto making = at + ".new";
         if (auto cleared = remove_all(area, making); !cleared) return std::unexpected(cleared.error());
@@ -908,7 +915,7 @@ Result<std::string> lay_frozen(History& history, kal_dir area, const ContentId& 
             auto into = make_directories(area, making);
             if (!into) return std::unexpected(into.error());
             // A second name writes into what the store holds: only where the tree can be given out to be read.
-            const auto placed = lay_out(history, *listing, into->get(), [](const std::string&, Kind) { return true; },
+            const auto placed = lay_out(history, *listing, trusted(into->get()), [](const std::string&, Kind) { return true; },
                                         volume_has(into->get(), kal::fs::attenuate));
             if (!placed) return std::unexpected(placed.error());
             if (!placed->unplaced.empty())
@@ -961,7 +968,7 @@ std::string asked_of(Lists lists, bool fold) {
 }
 
 // The handle that reads the laid out tree `laid` and keeps changes in `at`/kept.
-Result<Directory> apart_over(kal_dir area, const std::string& laid, const std::string& at) {
+Result<Directory> apart_over(const Base& area, const std::string& laid, const std::string& at) {
     const auto base = open_directory(area, laid);
     if (!base) return std::unexpected(base.error());
     const auto kept = open_directory(area, at + "/kept");
@@ -976,7 +983,7 @@ Result<Directory> apart_over(kal_dir area, const std::string& laid, const std::s
 }
 
 // What the volume says the time is, on the clock that says when a file was changed: of a directory made now.
-Result<std::int64_t> volume_time(kal_dir area, const std::string& at) {
+Result<std::int64_t> volume_time(const Base& area, const std::string& at) {
     if (auto made = make_directory(area, at); !made) return std::unexpected(made.error());
     const auto there = look(area, at);
     if (!there) return std::unexpected(there.error());
@@ -988,11 +995,11 @@ Result<std::int64_t> volume_time(kal_dir area, const std::string& at) {
 
 // Makes the directory of a branch apart. False where that cannot be done here, and nothing is left.
 Result<bool> WorkingDirectory::State::derive_apart(const ContentId& tree) {
-    const kal_dir area = place.area->get();
+    const Base area = place.at();
     const auto kept = make_directories(area, at() + "/kept");
     if (!kept) return std::unexpected(kept.error());
     if (volume_has(kept->get(), kal::fs::apart) && kal_fs_dir_apart != nullptr) {
-        const bool fold = !volume_has(area, kal::fs::case_sensitive);
+        const bool fold = !volume_has(area.directory, kal::fs::case_sensitive);
         const View view {lists, fold};
         const auto laid = lay_frozen(*place.history, area, tree, shown(view), asked_of(lists, fold));
         if (!laid && laid.error().cause != Cause::unsupported) return std::unexpected(laid.error());
@@ -1016,13 +1023,13 @@ Result<bool> WorkingDirectory::State::derive_apart(const ContentId& tree) {
 
 // The copy: every file of the tree that is shown, written into files/.
 Result<Cache> WorkingDirectory::State::derive_copy(const ContentId& tree) {
-    auto made = make_directories(place.area->get(), at() + "/files");
+    auto made = make_directories(place.at(), at() + "/files");
     if (!made) return std::unexpected(made.error());
     files = std::move(*made);
     const View view {lists, !volume_has(files.get(), kal::fs::case_sensitive)};
     const auto listing = place.history->listing(tree);
     if (!listing) return std::unexpected(listing.error());
-    auto placed = lay_out(*place.history, *listing, files.get(), shown(view), false);
+    auto placed = lay_out(*place.history, *listing, trusted(files.get()), shown(view), false);
     if (!placed) return std::unexpected(placed.error());
     lists.unplaced = std::move(placed->unplaced);
     return std::move(placed->index);
@@ -1030,7 +1037,7 @@ Result<Cache> WorkingDirectory::State::derive_copy(const ContentId& tree) {
 
 Result<WorkingDirectory> WorkingDirectory::derive(const Place& place, const Origin& origin) {
     History& history = *place.history;
-    const kal_dir area = place.area->get();
+    const Base area = place.at();
     const auto ref = branch_name(origin.scope, origin.branch);
     const auto head = history.head(ref);
     if (!head) return std::unexpected(head.error());
@@ -1070,7 +1077,7 @@ Result<WorkingDirectory> WorkingDirectory::derive(const Place& place, const Orig
         way = *small ? Way::copy : Way::apart;
     }
     // What is given is in what is laid out: what it was given from is nowhere the branch reaches.
-    const View seen {state->lists, !volume_has(area, kal::fs::case_sensitive)};
+    const View seen {state->lists, !volume_has(area.directory, kal::fs::case_sensitive)};
     auto given = give(history, state->base.tree, state->filter, shown(seen));
     if (!given) return std::unexpected(given.error());
     state->given = std::move(given->from);
@@ -1087,7 +1094,7 @@ Result<WorkingDirectory> WorkingDirectory::derive(const Place& place, const Orig
     }
     if (origin.carry_from) {
         const View view {state->lists, !volume_has(state->files.get(), kal::fs::case_sensitive)};
-        if (auto carried = carry_over(*origin.carry_from, state->files.get(), view, index); !carried)
+        if (auto carried = carry_over(*origin.carry_from, trusted(state->files.get()), view, index); !carried)
             return std::unexpected(carried.error());
     }
     if (auto written = write_text(area, at + "/index", encode_cache(index), false); !written)
@@ -1106,7 +1113,7 @@ Result<WorkingDirectory> WorkingDirectory::derive(const Place& place, const Orig
 
 Result<WorkingDirectory> WorkingDirectory::open(const Place& place, const std::string& scope,
                                                 const std::string& branch, Directory held, Filter filter) {
-    const kal_dir area = place.area->get();
+    const Base area = place.at();
     auto state = std::make_shared<State>();
     state->place  = place;
     state->scope  = scope;
@@ -1154,7 +1161,7 @@ Result<WorkingDirectory> WorkingDirectory::open(const Place& place, const std::s
         if (info->node != Node::directory || !tree)
             return fail(Cause::damaged, "the laid out version the branch reads is gone: " + state->apart.laid);
         {
-            const bool fold = !volume_has(area, kal::fs::case_sensitive);
+            const bool fold = !volume_has(area.directory, kal::fs::case_sensitive);
             const View view {state->lists, fold};
             const auto laid = lay_frozen(*place.history, area, *tree, shown(view), asked_of(state->lists, fold));
             if (!laid) return std::unexpected(laid.error());
@@ -1226,7 +1233,7 @@ Result<Committed> WorkingDirectory::commit(std::string label) {
     const View view {state_->lists, !volume_has(state_->files.get(), kal::fs::case_sensitive)};
     for (const auto& [path, cached] : *old)
         if (view.of(path, false) == Standing::carried) collected->cache.insert_or_assign(path, cached);
-    if (auto written = write_text(state_->place.area->get(), state_->at() + "/index",
+    if (auto written = write_text(state_->place.at(), state_->at() + "/index",
                                   encode_cache(collected->cache), false);
         !written)
         return std::unexpected(written.error());
@@ -1254,19 +1261,20 @@ Result<WrittenBack> WorkingDirectory::write_back(WriteBack what) {
 
 Result<void> WorkingDirectory::discard() {
     if (!state_) return {};
-    const auto area = state_->place.area;
+    const auto place = state_->place;
     const auto at = state_->at();
     // Said to be unfinished first: what is left by an end here is not taken for a whole directory.
-    if (auto marked = write_state(area->get(), at, {state_->base.id, {}, false, state_->lists, state_->apart, state_->given});
+    if (auto marked = write_state(place.at(), at, {state_->base.id, {}, false, state_->lists, state_->apart, state_->given});
         !marked)
         return marked;
     state_->files = Directory{};
     state_->lock  = File{};
     state_.reset();
-    return remove_all(area->get(), at);
+    // What still runs may be writing in it.
+    return remove_all(place.area->get(), at);
 }
 
-Result<std::vector<std::pair<std::string, std::string>>> working_directories(kal_dir area) {
+Result<std::vector<std::pair<std::string, std::string>>> working_directories(const Base& area) {
     std::vector<std::pair<std::string, std::string>> out;
     const auto top = look(area, "work");
     if (!top) return std::unexpected(top.error());
@@ -1282,11 +1290,11 @@ Result<std::vector<std::pair<std::string, std::string>>> working_directories(kal
 }
 
 Result<std::vector<ContentId>> working_bases(const Place& place) {
-    const auto all = working_directories(place.area->get());
+    const auto all = working_directories(place.at());
     if (!all) return std::unexpected(all.error());
     std::vector<ContentId> out;
     for (const auto& [scope, branch] : *all) {
-        const auto state = read_state(place.area->get(), home(scope, branch));
+        const auto state = read_state(place.at(), home(scope, branch));
         if (!state) return std::unexpected(state.error());
         if (!*state) continue;
         out.push_back((*state)->base);
@@ -1296,11 +1304,11 @@ Result<std::vector<ContentId>> working_bases(const Place& place) {
 }
 
 Result<std::vector<ContentId>> working_given(const Place& place) {
-    const auto all = working_directories(place.area->get());
+    const auto all = working_directories(place.at());
     if (!all) return std::unexpected(all.error());
     std::vector<ContentId> out;
     for (const auto& [scope, branch] : *all) {
-        const auto state = read_state(place.area->get(), home(scope, branch));
+        const auto state = read_state(place.at(), home(scope, branch));
         if (!state) return std::unexpected(state.error());
         if (!*state) continue;
         for (const auto& all : (*state)->given | std::views::values)
@@ -1310,11 +1318,11 @@ Result<std::vector<ContentId>> working_given(const Place& place) {
 }
 
 Result<std::vector<Laid>> working_laid(const Place& place) {
-    const auto all = working_directories(place.area->get());
+    const auto all = working_directories(place.at());
     if (!all) return std::unexpected(all.error());
     std::vector<Laid> out;
     for (const auto& [scope, branch] : *all) {
-        const auto state = read_state(place.area->get(), home(scope, branch));
+        const auto state = read_state(place.at(), home(scope, branch));
         if (!state) return std::unexpected(state.error());
         if (!*state || (*state)->apart.laid.empty()) continue;
         const auto& name = (*state)->apart.laid;
@@ -1326,7 +1334,7 @@ Result<std::vector<Laid>> working_laid(const Place& place) {
 }
 
 Result<Directory> freeze(const Place& place, const Version& version, const Filter& filter) {
-    const kal_dir area = place.area->get();
+    const Base area = place.at();
     const Wanted all = [](const std::string&, Kind) { return true; };
     const auto given = give(*place.history, version.tree, filter, all);
     if (!given) return std::unexpected(given.error());

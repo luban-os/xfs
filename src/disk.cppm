@@ -75,7 +75,7 @@ public:
         first.resize(*got);
         if (first.size() <= kPackedMost) {
             const Stored small {ContentId::of(first), first.size()};
-            const auto there = look(root_.get(), path_of(shelf, small.id));
+            const auto there = look(root(), path_of(shelf, small.id));
             if (!there) return std::unexpected(there.error());
             if (there->node == Node::file && there->size == small.size) return small;
             if (auto added = packs_->add(shelf, small.id, first); !added) return std::unexpected(added.error());
@@ -87,13 +87,13 @@ public:
             if (auto placed = place(temporary, shelf, *stored); !placed) stored = std::unexpected(placed.error());
         }
         // Gone already where it was renamed into place.
-        static_cast<void>(remove_name(root_.get(), temporary));
+        static_cast<void>(remove_name(root(), temporary));
         return stored;
     }
 
     Result<std::optional<std::uint64_t>> size(Shelf shelf, const ContentId& id) override {
         if (const auto packed = packs_->size(shelf, id)) return packed;
-        const auto info = look(root_.get(), path_of(shelf, id));
+        const auto info = look(root(), path_of(shelf, id));
         if (!info) return std::unexpected(info.error());
         if (info->node != Node::file) return std::nullopt;
         return std::optional<std::uint64_t>{info->size};
@@ -102,18 +102,18 @@ public:
     Result<std::unique_ptr<Source>> get(Shelf shelf, const ContentId& id) override {
         auto packed = packs_->get(shelf, id);
         if (!packed || *packed) return packed;
-        auto file = File::open(root_.get(), path_of(shelf, id), kal::fs::open::read);
+        auto file = File::open(root(), path_of(shelf, id), kal::fs::open::read);
         if (!file) return std::unexpected(file.error());
         return std::make_unique<File>(std::move(*file));
     }
 
     Result<std::vector<ContentId>> list(Shelf shelf) override {
         const auto top = std::format("{}/sha256", kShelves[static_cast<std::size_t>(shelf)]);
-        const auto groups = xfs::list(root_.get(), top);
+        const auto groups = xfs::list(root(), top);
         if (!groups) return std::unexpected(groups.error());
         auto out = packs_->list(shelf);
         for (const auto& [group, _] : *groups) {
-            const auto names = xfs::list(root_.get(), top + "/" + group);
+            const auto names = xfs::list(root(), top + "/" + group);
             if (!names) return std::unexpected(names.error());
             for (const auto& [name, unused] : *names)
                 if (const auto id = ContentId::parse("sha256:" + group + name)) out.push_back(*id);
@@ -124,7 +124,7 @@ public:
     }
 
     Result<void> remove(Shelf shelf, const ContentId& id) override {
-        const auto removed = remove_name(root_.get(), path_of(shelf, id));
+        const auto removed = remove_name(root(), path_of(shelf, id));
         if (!removed && removed.error().cause != Cause::not_found) return removed;
         packs_->forget(shelf, id);
         return {};
@@ -139,10 +139,10 @@ public:
         const std::lock_guard guard {values_};
         // A move that ended between writing the new value and naming it leaves it beside.
         for (const auto& path : {std::string{name}, std::string{name} + std::string{kNew}}) {
-            const auto info = look(root_.get(), path);
+            const auto info = look(root(), path);
             if (!info) return std::unexpected(info.error());
             if (info->node != Node::file) continue;
-            const auto written = read_text(root_.get(), path);
+            const auto written = read_text(root(), path);
             if (!written) return std::unexpected(written.error());
             if (auto value = value_of(*written)) return value;
             if (path == name) return fail(Cause::damaged, std::format("the store's {} is not whole", name));
@@ -162,19 +162,19 @@ public:
         const std::lock_guard guard {values_};
         const auto slash = name.rfind('/');
         if (slash != name.npos) {
-            if (auto made = make_directories(root_.get(), name.substr(0, slash)); !made)
+            if (auto made = make_directories(root(), name.substr(0, slash)); !made)
                 return std::unexpected(made.error());
         }
         const auto beside = std::string{name} + std::string{kNew};
         const auto text   = std::format("{}\n{}", value.size(), value);
-        if (auto written = write_text(root_.get(), beside, text, durable); !written) return written;
-        return rename_name(root_.get(), beside, root_.get(), name);
+        if (auto written = write_text(root(), beside, text, durable); !written) return written;
+        return rename_name(root(), beside, root(), name);
     }
 
     Result<void> erase(std::string_view name) override {
         const std::lock_guard guard {values_};
         for (const auto& path : {std::string{name} + std::string{kNew}, std::string{name}}) {
-            const auto removed = remove_name(root_.get(), path);
+            const auto removed = remove_name(root(), path);
             if (!removed && removed.error().cause != Cause::not_found) return removed;
         }
         return {};
@@ -187,10 +187,10 @@ public:
         while (!todo.empty()) {
             const auto at = std::move(todo.back());
             todo.pop_back();
-            const auto info = look(root_.get(), at);
+            const auto info = look(root(), at);
             if (!info) return std::unexpected(info.error());
             if (info->node != Node::directory) continue;
-            const auto entries = xfs::list(root_.get(), at);
+            const auto entries = xfs::list(root(), at);
             if (!entries) return std::unexpected(entries.error());
             for (const auto& [entry, what] : *entries) {
                 auto path = at + "/" + entry;
@@ -201,22 +201,25 @@ public:
         return out | std::ranges::to<std::vector>();
     }
 
-    Result<bool> link(const ContentId& id, kal_dir into, std::string_view name, std::int64_t modified_ns,
+    Result<bool> link(const ContentId& id, const Base& into, std::string_view name, std::int64_t modified_ns,
                       bool executable) override {
-        if (!volume_has(into, kal::fs::hard_links)) return false;
+        if (!volume_has(into.directory, kal::fs::hard_links)) return false;
         const auto path = path_of(Shelf::contents, id);
-        const auto info = look(root_.get(), path);
+        const auto info = look(root(), path);
         if (!info) return std::unexpected(info.error());
         if (info->node != Node::file || info->modified_ns != modified_ns
             || (info->records_run && info->executable != executable))
             return false;
-        return make_hard_link(root_.get(), path, into, name);
+        return make_hard_link(root(), path, into, name);
     }
 
 private:
+    // Nobody else writes in a store.
+    Base root() const { return trusted(root_.get()); }
+
     Result<Stored> write_temporary(const std::string& temporary, std::span<const std::byte> first, Source& source,
                                    const Meta& meta) {
-        auto file = File::open(root_.get(), temporary,
+        auto file = File::open(root(), temporary,
                                kal::fs::open::write | kal::fs::open::create | kal::fs::open::exclusive);
         if (!file) return std::unexpected(file.error());
         ContentHash hash;
@@ -232,7 +235,7 @@ private:
             if (auto written = file->write(bytes); !written) return std::unexpected(written.error());
         }
         if (meta.executable && volume_has(root_.get(), kal::fs::executable)) {
-            if (auto marked = set_executable(root_.get(), temporary, true); !marked)
+            if (auto marked = set_executable(root(), temporary, true); !marked)
                 return std::unexpected(marked.error());
         }
         if (meta.modified_ns && volume_has(root_.get(), kal::fs::modified_time)) {
@@ -248,8 +251,8 @@ private:
         if (!there) return std::unexpected(there.error());
         if (*there && **there == stored.size) return {};
         const auto directory = path.substr(0, path.rfind('/'));
-        if (auto made = make_directories(root_.get(), directory); !made) return std::unexpected(made.error());
-        return rename_name(root_.get(), temporary, root_.get(), path);
+        if (auto made = make_directories(root(), directory); !made) return std::unexpected(made.error());
+        return rename_name(root(), temporary, root(), path);
     }
 
     Directory              root_;
@@ -322,7 +325,7 @@ Result<std::shared_ptr<Storage>> directory_storage(kal_dir at) {
             return std::unexpected(there.error());
     }
     if (auto there = make_directories(root->get(), "tmp"); !there) return std::unexpected(there.error());
-    auto packs = Packs::load(root->get());
+    auto packs = Packs::load(trusted(root->get()));
     if (!packs) return std::unexpected(packs.error());
     // Said before anything of this format is written, so that what does not know it says so.
     if (format != kStoreFormat) {

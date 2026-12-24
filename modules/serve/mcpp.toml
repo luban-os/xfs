@@ -17,6 +17,7 @@ sources = ["src/*.cppm"]
 
 [dependencies]
 mcpplibs.openkal = ">=0.27.1, <0.28.0"
+luban.xfs-names  = { path = "../names" }
 
 [target.linux.dependencies]
 mcpplibs.openkal-linux = ">=0.28.1, <0.29.0"

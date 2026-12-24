@@ -21,6 +21,7 @@ scope->write_back(done->version, project_directory, first->version);
 |---|---|
 | `luban.xfs` | records a directory, also one in use; branches it, a large one without a copy where the environment keeps changes apart; lists, commits and merges changes; writes a version back; collects what nothing needs |
 | `luban.xfs-serve` (`modules/serve`) | answers FUSE requests about a directory, as bytes |
+| `luban.xfs-names` (`modules/names`) | opens what has a name in a directory others write into, and never through a link |
 
 Every failure is a `std::expected` that says what happened and where. The format of the store is in
 [docs/store.md](docs/store.md), measured costs in [docs/measurements.md](docs/measurements.md).
@@ -33,9 +34,8 @@ Every failure is a `std::expected` that says what happened and where. The format
 
 ## What it does not hold
 
-Owners, permissions other than the right to execute, extended attributes, sockets, pipes and hard-link
-relations are not in a version. Where a volume tells no time of its own of a change, a rewrite that keeps a
-file's size and restores its time is not seen.
+Owners, permissions but the right to execute, extended attributes, sockets, pipes and hard-link relations. Where a
+volume tells no time of its own of a change, a rewrite that keeps a file's size and restores its time is not seen.
 
 ## Build and test
 

@@ -1,5 +1,5 @@
 // luban.xfs.files: what xfs asks of openkal -- directories and files it owns, names looked at without
-// following them, and names too long to be given in one piece.
+// following them, names in directories others write into, and names too long to be given in one piece.
 export module luban.xfs.files;
 
 import std;
@@ -56,6 +56,16 @@ struct Info {
     bool                         records_run { false };    // the volume records the right to execute
 };
 
+// What a name is beneath. Others may be writing there while it is read or written: each directory on the way to a name is
+// opened from the one above it, and a link is no way and no file (luban.xfs.names).
+struct Base {
+    kal_dir directory {};
+    bool    trusted { false };
+    Base(kal_dir others) : directory(others) {}
+};
+// One that nobody else writes into, or a name somebody says: read as the system reads it, in one step and through links.
+Base trusted(kal_dir directory);
+
 class File final : public Source {
 public:
     File() = default;
@@ -63,7 +73,7 @@ public:
     File& operator=(File&& other) noexcept;
     ~File() override;
 
-    static Result<File> open(kal_dir base, std::string_view path, kal::fs::open_flags flags);
+    static Result<File> open(const Base& base, std::string_view path, kal::fs::open_flags flags);
     Result<std::size_t> read(std::span<std::byte> into) override;
     Result<void> write(std::span<const std::byte> bytes);
     // At a place of the file, which leaves where the two above are: several threads may read at once.
@@ -83,23 +93,24 @@ private:
 // What an openkal condition means, said of what was being done to what.
 std::unexpected<Error> fail_of(int condition, std::string_view doing, std::string_view path);
 
-// Every name below is relative to `base`, with `/` between its parts, of any length: one longer than
-// openkal takes is opened a piece at a time.
-Result<Info> look(kal_dir base, std::string_view path);
-Result<Directory> open_directory(kal_dir base, std::string_view path);    // "" is base itself
-Result<Directory> make_directories(kal_dir base, std::string_view path);  // and those above it
-Result<void> make_directory(kal_dir base, std::string_view path);
-Result<void> remove_name(kal_dir base, std::string_view path);            // a file, a link, an empty directory
-Result<void> remove_all(kal_dir base, std::string_view path);             // and all beneath; absent is no error
-Result<void> rename_name(kal_dir from, std::string_view a, kal_dir to, std::string_view b);
-Result<std::string> read_link(kal_dir base, std::string_view path);
-Result<void> make_link(kal_dir base, std::string_view path, std::string_view target);
-Result<bool> make_hard_link(kal_dir from, std::string_view a, kal_dir to, std::string_view b);    // false: cannot here
-Result<void> set_executable(kal_dir base, std::string_view path, bool executable);
+// Every name below is relative to `base`, with `/` between its parts, of any length.
+Result<Info> look(const Base& base, std::string_view path);
+Result<Directory> open_directory(const Base& base, std::string_view path);    // "" is base itself
+Result<Directory> make_directories(const Base& base, std::string_view path);  // and those above it
+Result<void> make_directory(const Base& base, std::string_view path);
+Result<void> remove_name(const Base& base, std::string_view path);            // a file, a link, an empty directory
+Result<void> remove_all(const Base& base, std::string_view path);             // and all beneath; absent is no error
+Result<void> rename_name(const Base& from, std::string_view a, const Base& to, std::string_view b);
+Result<std::string> read_link(const Base& base, std::string_view path);
+Result<void> make_link(const Base& base, std::string_view path, std::string_view target);
+Result<bool> make_hard_link(const Base& from, std::string_view a, const Base& to, std::string_view b);    // false: cannot here
+Result<void> set_executable(const Base& base, std::string_view path, bool executable);
 // The names of a directory, in the order of their bytes.
-Result<std::vector<std::pair<std::string, Info>>> list(kal_dir directory, std::string_view path);
-Result<std::string> read_text(kal_dir base, std::string_view path);       // for what is known to be small
-Result<void> write_text(kal_dir base, std::string_view path, std::string_view bytes, bool durable);
+using Names = std::vector<std::pair<std::string, Info>>;
+Result<Names> list(const Base& base, std::string_view path);
+Result<Names> list(const Directory& directory, std::string_view called);    // opened; `called` in what is said of it
+Result<std::string> read_text(const Base& base, std::string_view path);       // for what is known to be small
+Result<void> write_text(const Base& base, std::string_view path, std::string_view bytes, bool durable);
 
 bool volume_has(kal_dir directory, kal::fs::props property);
 std::string random_name();
@@ -111,6 +122,8 @@ Result<void> in_parallel(std::size_t count, const std::function<Result<void>(std
 }  // namespace luban::xfs
 
 module :private;
+
+import luban.xfs.names;
 
 namespace luban::xfs {
 
@@ -128,8 +141,14 @@ struct Place {
     std::string_view name;
 };
 
-Result<Place> place(kal_dir base, std::string_view path) {
-    Place at {{}, base, path};
+Result<Place> place(const Base& base, std::string_view path) {
+    Place at {{}, base.directory, path};
+    if (const auto slash = path.rfind('/'); !base.trusted && slash != path.npos) {
+        if (const int e = names::open_beneath(base.directory, path.substr(0, slash), &at.dir))
+            return fail_of(e, "opening a directory on the way to", path);
+        at.opened = Directory{at.dir};
+        at.name.remove_prefix(slash + 1);
+    }
     while (at.name.size() > piece_limit()) {
         const auto cut = at.name.rfind('/', piece_limit());
         if (cut == at.name.npos || cut == 0) return fail(Cause::invalid, std::format("a name too long: {}", path));
@@ -168,6 +187,12 @@ Result<void> done(int condition, std::string_view doing, std::string_view path) 
 }
 
 }  // namespace
+
+Base trusted(kal_dir directory) {
+    Base out {directory};
+    out.trusted = true;
+    return out;
+}
 
 std::unexpected<Error> fail_of(int condition, std::string_view doing, std::string_view path) {
     Cause cause = Cause::io;
@@ -220,13 +245,14 @@ File::~File() {
     if (file_.h) kal::fs::close(file_);
 }
 
-Result<File> File::open(kal_dir base, std::string_view path, kal::fs::open_flags flags) {
+Result<File> File::open(const Base& base, std::string_view path, kal::fs::open_flags flags) {
     auto at = place(base, path);
     if (!at) return std::unexpected(at.error());
     File file;
     file.path_ = path;
-    if (const int e = kal::fs::open_file(at->dir, at->name.data(), at->name.size(), flags, &file.file_))
-        return fail_of(e, "opening", path);
+    const int e = base.trusted ? kal::fs::open_file(at->dir, at->name.data(), at->name.size(), flags, &file.file_)
+                               : names::open_file(at->dir, at->name, flags, &file.file_);
+    if (e != kal_ok) return fail_of(e, "opening", path);
     return file;
 }
 
@@ -275,8 +301,10 @@ Result<Info> File::info() const {
     return info_of(raw);
 }
 
-Result<Info> look(kal_dir base, std::string_view path) {
+Result<Info> look(const Base& base, std::string_view path) {
     auto at = place(base, path);
+    // A name beneath what is no directory is not there.
+    if (!at && (at.error().cause == Cause::not_found || at.error().cause == Cause::exists)) return Info{};
     if (!at) return std::unexpected(at.error());
     auto raw = kal::fs::info_for_caller();
     const int e = kal_fs_info(at->dir, at->name.data(), at->name.size(), kal::fs::no_resolve, kAsked, &raw);
@@ -285,22 +313,27 @@ Result<Info> look(kal_dir base, std::string_view path) {
     return info_of(raw);
 }
 
-Result<Directory> open_directory(kal_dir base, std::string_view path) {
-    auto at = place(base, path);
-    if (!at) return std::unexpected(at.error());
+Result<Directory> open_directory(const Base& base, std::string_view path) {
     kal_dir out {};
-    if (const int e = kal_fs_open_dir(at->dir, at->name.data(), at->name.size(), &out))
-        return fail_of(e, "opening the directory", path);
+    int     e = kal_ok;
+    if (base.trusted) {
+        auto at = place(base, path);
+        if (!at) return std::unexpected(at.error());
+        e = kal_fs_open_dir(at->dir, at->name.data(), at->name.size(), &out);
+    } else {
+        e = names::open_beneath(base.directory, path == "." ? "" : path, &out);
+    }
+    if (e != kal_ok) return fail_of(e, "opening the directory", path);
     return Directory{out};
 }
 
-Result<void> make_directory(kal_dir base, std::string_view path) {
+Result<void> make_directory(const Base& base, std::string_view path) {
     auto at = place(base, path);
     if (!at) return std::unexpected(at.error());
     return done(kal_fs_mkdir(at->dir, at->name.data(), at->name.size()), "making the directory", path);
 }
 
-Result<Directory> make_directories(kal_dir base, std::string_view path) {
+Result<Directory> make_directories(const Base& base, std::string_view path) {
     for (std::size_t end = 0; !path.empty() && end != path.npos;) {
         end = path.find('/', end + 1);
         const auto made = make_directory(base, path.substr(0, end));
@@ -309,34 +342,40 @@ Result<Directory> make_directories(kal_dir base, std::string_view path) {
     return open_directory(base, path);
 }
 
-Result<void> remove_name(kal_dir base, std::string_view path) {
+Result<void> remove_name(const Base& base, std::string_view path) {
     auto at = place(base, path);
     if (!at) return std::unexpected(at.error());
     return done(kal_fs_remove(at->dir, at->name.data(), at->name.size()), "removing", path);
 }
 
-Result<void> remove_all(kal_dir base, std::string_view path) {
-    // What is still to go, the deepest last; a directory is removed when it is met again, emptied.
+Result<void> remove_all(const Base& base, std::string_view path) {
+    const auto info = look(base, path);
+    if (!info) return std::unexpected(info.error());
+    if (info->node == Node::absent) return {};
+    if (info->node != Node::directory) return remove_name(base, path);
+    // Directories that are still to go, the deepest last; one is removed when it is met again, emptied.
     std::vector<std::pair<std::string, bool>> todo {{std::string{path}, false}};
     while (!todo.empty()) {
         auto [name, emptied] = std::move(todo.back());
         todo.pop_back();
-        const auto info = look(base, name);
-        if (!info) return std::unexpected(info.error());
-        if (info->node == Node::absent) continue;
-        if (info->node != Node::directory || emptied) {
+        if (emptied) {
             if (auto removed = remove_name(base, name); !removed) return removed;
             continue;
         }
-        const auto names = list(base, name);
+        const auto directory = open_directory(base, name);
+        if (!directory) return std::unexpected(directory.error());
+        const auto names = list(*directory, name);
         if (!names) return std::unexpected(names.error());
         todo.emplace_back(name, true);
-        for (const auto& [child, _] : *names) todo.emplace_back(name + "/" + child, false);
+        for (const auto& [child, what] : *names) {
+            if (what.node == Node::directory) todo.emplace_back(name + "/" + child, false);
+            else if (auto removed = remove_name(directory->get(), child); !removed) return removed;
+        }
     }
     return {};
 }
 
-Result<void> rename_name(kal_dir from, std::string_view a, kal_dir to, std::string_view b) {
+Result<void> rename_name(const Base& from, std::string_view a, const Base& to, std::string_view b) {
     auto x = place(from, a);
     auto y = place(to, b);
     if (!x) return std::unexpected(x.error());
@@ -345,7 +384,7 @@ Result<void> rename_name(kal_dir from, std::string_view a, kal_dir to, std::stri
                 "renaming to", b);
 }
 
-Result<std::string> read_link(kal_dir base, std::string_view path) {
+Result<std::string> read_link(const Base& base, std::string_view path) {
     auto at = place(base, path);
     if (!at) return std::unexpected(at.error());
     std::string target(256, '\0');
@@ -358,14 +397,14 @@ Result<std::string> read_link(kal_dir base, std::string_view path) {
     }
 }
 
-Result<void> make_link(kal_dir base, std::string_view path, std::string_view target) {
+Result<void> make_link(const Base& base, std::string_view path, std::string_view target) {
     auto at = place(base, path);
     if (!at) return std::unexpected(at.error());
     return done(kal_fs_link_create(at->dir, at->name.data(), at->name.size(), target.data(), target.size(), 0),
                 "making the link", path);
 }
 
-Result<bool> make_hard_link(kal_dir from, std::string_view a, kal_dir to, std::string_view b) {
+Result<bool> make_hard_link(const Base& from, std::string_view a, const Base& to, std::string_view b) {
     auto x = place(from, a);
     auto y = place(to, b);
     if (!x) return std::unexpected(x.error());
@@ -376,20 +415,30 @@ Result<bool> make_hard_link(kal_dir from, std::string_view a, kal_dir to, std::s
     return fail_of(e, "giving a second name", b);
 }
 
-Result<void> set_executable(kal_dir base, std::string_view path, bool executable) {
+Result<void> set_executable(const Base& base, std::string_view path, bool executable) {
     auto at = place(base, path);
     if (!at) return std::unexpected(at.error());
+    // openkal gives the right by a name alone, through links.
+    if (!base.trusted) {
+        const auto info = look(at->dir, at->name);
+        if (!info) return std::unexpected(info.error());
+        if (info->node != Node::file) return fail_of(info->node == Node::absent ? kal_err_not_found : kal_err_exists, "setting the right to execute of", path);
+    }
     return done(kal_fs_set_executable_at(at->dir, at->name.data(), at->name.size(), executable ? 1 : 0),
                 "setting the right to execute of", path);
 }
 
-Result<std::vector<std::pair<std::string, Info>>> list(kal_dir directory, std::string_view path) {
-    auto opened = open_directory(directory, path);
+Result<Names> list(const Base& base, std::string_view path) {
+    const auto opened = open_directory(base, path);
     if (!opened) return std::unexpected(opened.error());
-    const kal_dir dir = opened->get();
+    return list(*opened, path);
+}
+
+Result<Names> list(const Directory& directory, std::string_view called) {
+    const kal_dir dir = directory.get();
     kal_uintptr iter = 0;
-    if (const int e = kal_fs_list_begin(dir, &iter)) return fail_of(e, "listing", path);
-    std::vector<std::pair<std::string, Info>> out;
+    if (const int e = kal_fs_list_begin(dir, &iter)) return fail_of(e, "listing", called);
+    Names out;
     std::array<char, kName> name;
     while (iter != 0) {
         kal_uintptr length = 0;
@@ -397,10 +446,10 @@ Result<std::vector<std::pair<std::string, Info>>> list(kal_dir directory, std::s
         if (const int e = kal_fs_list_next_info(dir, &iter, name.data(), name.size(), &length, kAsked, &raw)) {
             // A name that went while the directory was being read is not one of its names.
             if (e == kal_err_not_found) continue;
-            return fail_of(e, "listing", path);
+            return fail_of(e, "listing", called);
         }
         if (length == 0) continue;
-        if (length > name.size()) return fail(Cause::invalid, std::format("a name too long in {}", path));
+        if (length > name.size()) return fail(Cause::invalid, std::format("a name too long in {}", called));
         const std::string_view text {name.data(), length};
         if (text == "." || text == "..") continue;
         Info info = info_of(raw);
@@ -419,7 +468,7 @@ Result<std::vector<std::pair<std::string, Info>>> list(kal_dir directory, std::s
     return out;
 }
 
-Result<std::string> read_text(kal_dir base, std::string_view path) {
+Result<std::string> read_text(const Base& base, std::string_view path) {
     auto file = File::open(base, path, kal::fs::open::read);
     if (!file) return std::unexpected(file.error());
     std::string out;
@@ -432,7 +481,7 @@ Result<std::string> read_text(kal_dir base, std::string_view path) {
     }
 }
 
-Result<void> write_text(kal_dir base, std::string_view path, std::string_view bytes, bool durable) {
+Result<void> write_text(const Base& base, std::string_view path, std::string_view bytes, bool durable) {
     auto file = File::open(base, path, kal::fs::open::write | kal::fs::open::create | kal::fs::open::truncate);
     if (!file) return std::unexpected(file.error());
     if (auto written = file->write(std::as_bytes(std::span{bytes})); !written) return written;

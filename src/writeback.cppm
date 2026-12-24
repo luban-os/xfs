@@ -112,15 +112,16 @@ Result<void> nothing_else(kal_dir to, const Plan& p) {
     return {};
 }
 
-Result<void> stage(History& history, kal_dir to, const std::string& at, const Entry& entry, Time time) {
+// A file or a link that comes, made in the directory a writing keeps its own in.
+Result<void> stage(History& history, kal_dir staging, const std::string& at, const Entry& entry, Time time) {
     if (entry.kind == Kind::link) {
         const auto target = history.content_bytes(entry.content);
         if (!target) return std::unexpected(target.error());
-        return make_link(to, at, *target);
+        return make_link(staging, at, *target);
     }
     auto source = history.content(entry.content);
     if (!source) return std::unexpected(source.error());
-    auto file = File::open(to, at, kal::fs::open::write | kal::fs::open::create | kal::fs::open::exclusive);
+    auto file = File::open(staging, at, kal::fs::open::write | kal::fs::open::create | kal::fs::open::exclusive);
     if (!file) return std::unexpected(file.error());
     std::vector<std::byte> piece(1 << 17);
     while (true) {
@@ -129,24 +130,24 @@ Result<void> stage(History& history, kal_dir to, const std::string& at, const En
         if (*n == 0) break;
         if (auto written = file->write(std::span{piece}.first(*n)); !written) return written;
     }
-    if (time == Time::of_the_version && volume_has(to, kal::fs::modified_time)) {
+    if (time == Time::of_the_version && volume_has(staging, kal::fs::modified_time)) {
         if (auto timed = file->set_modified(entry.modified_ns); !timed) return timed;
     }
-    if (entry.executable && volume_has(to, kal::fs::executable)) {
-        if (auto marked = set_executable(to, at, true); !marked) return marked;
+    if (entry.executable && volume_has(staging, kal::fs::executable)) {
+        if (auto marked = set_executable(staging, at, true); !marked) return marked;
     }
     return file->flush();
 }
 
 // Moves a name out of the way and checks that it is still what was recorded: what somebody changed
 // meanwhile goes back.
-Result<void> set_aside(kal_dir to, const std::string& path, const std::string& aside, const Cache& read,
+Result<void> set_aside(kal_dir to, const std::string& path, kal_dir staging, const std::string& aside, const Cache& read,
                        const Listing& now) {
     // A rename is a change too: the volume's time of the last one is asked for before.
     const auto before = look(to, path);
     if (!before) return std::unexpected(before.error());
-    if (auto moved = rename_name(to, path, to, aside); !moved) return moved;
-    const auto info = look(to, aside);
+    if (auto moved = rename_name(to, path, staging, aside); !moved) return moved;
+    const auto info = look(staging, aside);
     if (!info) return std::unexpected(info.error());
     const auto& entry = now.at(path);
     bool same = false;
@@ -155,7 +156,7 @@ Result<void> set_aside(kal_dir to, const std::string& path, const std::string& a
     const bool untouched = seen != read.end()
         && (before->changed_ns == 0 || seen->second.changed_ns == 0 || before->changed_ns == seen->second.changed_ns);
     if (entry.kind == Kind::link) {
-        const auto target = read_link(to, aside);
+        const auto target = read_link(staging, aside);
         same = target && ContentId::of(*target) == entry.content;
     } else if (info->records_run && info->executable != entry.executable) {
         same = false;
@@ -164,7 +165,7 @@ Result<void> set_aside(kal_dir to, const std::string& path, const std::string& a
             && (!info->identified || info->identity == seen->second.identity);
     } else {
         // Too new to have been remembered by its times, or changed since: read it.
-        auto file = File::open(to, aside, kal::fs::open::read);
+        auto file = File::open(staging, aside, kal::fs::open::read);
         if (!file) return std::unexpected(file.error());
         ContentHash hash;
         std::vector<std::byte> piece(1 << 16);
@@ -177,23 +178,23 @@ Result<void> set_aside(kal_dir to, const std::string& path, const std::string& a
         same = hash.finish() == entry.content;
     }
     if (same) return {};
-    if (auto back = rename_name(to, aside, to, path); !back) return back;
+    if (auto back = rename_name(staging, aside, to, path); !back) return back;
     return fail(Cause::moved, path + " changed while the directory was being written: record it again and merge");
 }
 
-// The names moved out of the way so far, and where each went.
+// The names moved out of the way so far, and which each has in the writing's own directory.
 using Aside = std::vector<std::pair<std::string, std::string>>;
 
-Result<void> apply(History& history, kal_dir to, const std::string& staging, const Plan& p, const Listing& now,
+Result<void> apply(History& history, kal_dir to, kal_dir staging, const Plan& p, const Listing& now,
                    const Listing& target, const Cache& read, Time time, Aside& aside, WrittenBack& out) {
     // All new contents first: a volume that is full says so before anything has changed.
     for (std::size_t i = 0; i < p.place.size(); ++i)
-        if (auto staged = stage(history, to, std::format("{}/new-{}", staging, i), target.at(p.place[i]), time); !staged)
+        if (auto staged = stage(history, staging, std::format("new-{}", i), target.at(p.place[i]), time); !staged)
             return staged;
     std::set<std::string_view> replaced(p.remove.begin(), p.remove.end());
     const auto move_aside = [&](const std::string& path) {
-        const auto where = std::format("{}/old-{}", staging, aside.size());
-        auto moved = set_aside(to, path, where, read, now);
+        const auto where = std::format("old-{}", aside.size());
+        auto moved = set_aside(to, path, staging, where, read, now);
         if (moved) aside.emplace_back(path, where);
         return moved;
     };
@@ -220,7 +221,7 @@ Result<void> apply(History& history, kal_dir to, const std::string& staging, con
         if (!there) return std::unexpected(there.error());
         if (there->node != Node::absent)
             return fail(Cause::moved, p.place[i] + " appeared while the directory was being written");
-        if (auto put = rename_name(to, std::format("{}/new-{}", staging, i), to, p.place[i]); !put) return put;
+        if (auto put = rename_name(staging, std::format("new-{}", i), to, p.place[i]); !put) return put;
         out.written.push_back(p.place[i]);
     }
     for (const auto& path : p.time) {
@@ -284,14 +285,14 @@ bool cleared(History& history, kal_dir to, const std::string& at) {
 
 // After a writing that failed: what was moved aside and has no successor goes back. False when something
 // could not, and is still where it was put.
-bool put_back(kal_dir to, const Aside& aside) {
+bool put_back(kal_dir to, kal_dir staging, const Aside& aside) {
     bool whole = true;
     for (const auto& [path, where] : std::views::reverse(aside)) {
         const auto there = look(to, path);
         if (there && there->node != Node::absent) continue;    // its successor is there
         const auto slash = path.rfind('/');
         if (slash != path.npos && !make_directories(to, path.substr(0, slash))) whole = false;
-        else if (!rename_name(to, where, to, path)) whole = false;
+        else if (!rename_name(staging, where, to, path)) whole = false;
     }
     return whole;
 }
@@ -360,11 +361,15 @@ Result<WrittenBack> write_back(History& history, kal_dir to, const WriteBack& wh
     if (auto clear = nothing_else(to, p); !clear) return std::unexpected(clear.error());
     const auto staging = std::string{kStaging} + random_name();
     if (auto made = make_directory(to, staging); !made) return std::unexpected(made.error());
+    auto own = open_directory(to, staging);
+    if (!own) return std::unexpected(own.error());
     Aside aside;
-    auto done = apply(history, to, staging, p, now->listing, *target, now->cache, what.time, aside, out);
+    auto done = apply(history, to, own->get(), p, now->listing, *target, now->cache, what.time, aside, out);
+    const bool back = done || put_back(to, own->get(), aside);
+    *own = Directory{};    // a directory that is open is not removed everywhere
     if (!done) {
         auto error = done.error();
-        if (put_back(to, aside)) static_cast<void>(remove_all(to, staging));
+        if (back) static_cast<void>(remove_all(to, staging));
         else error.what += "; some of what was there is still in " + staging;
         error.what += "; the directory as it was is the version " + out.before.id.text();
         return std::unexpected(std::move(error));

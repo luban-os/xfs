@@ -502,6 +502,68 @@ UTest Xfs__NothingOutsideTheDirectoryIsReached{"Xfs.NothingOutsideTheDirectoryIs
     expect(names(outer.get()).size() == 2u) << said(shape(outer.get()));
 }};
 
+// A directory served may be served to another as well, or worked in beside: who writes there puts a link where a directory or a file
+// was, at any time.
+UTest Xfs__WhoeverElseWritesThereLeadsNobodyOut{"Xfs.WhoeverElseWritesThereLeadsNobodyOut", tag{"serve"}, clause{"XFS-SERVE-BOUNDS"}, clause{"XFS-NO-WAY-OUT"}, [] {
+    const auto outer = scratch("beside");
+    write(outer.get(), "out/file", "outside");
+    write(outer.get(), "served/d/file", "inside");
+    write(outer.get(), "served/one", "inside");
+    const auto shared = open(outer.get(), "served"), out = open(outer.get(), "out");
+    if (!can_link(shared.get())) return;
+    make_link(shared.get(), "way", "../out");
+    make_link(shared.get(), "to-one", "../out/file");
+    for (const auto& [name, link] : {std::pair{"d", "way"}, std::pair{"one", "to-one"}}) {
+        serve::Server server {shared.get(), {.open_files = 8}};
+        Guest guest {server};
+        guest.init();
+        const Swapping other {shared.get(), name, link};
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds{700};
+        for (int round = 0; std::chrono::steady_clock::now() < until; ++round) {
+            const auto dir  = guest.lookup(kRoot, "d");
+            const auto file = guest.lookup(dir.node, "file"), one = guest.lookup(kRoot, "one");
+            for (const auto node : {file.node, one.node}) {
+                const auto [error, handle] = guest.open(node, 2);
+                const auto text = error ? std::string{} : guest.read(node, handle, 0, 100).body;
+                expect(text != std::string{"outside"} && ne(get64(guest.getattr(node).body, 24), std::uint64_t{7})) << "its text, and its length";
+                if (!error) guest.write(node, handle, 0, "inside");
+                if (!error) guest.release(node, handle);
+            }
+            const auto [made, handle] = guest.create(dir.node, std::format("made{}", round % 10), 1);
+            if (!made.error) guest.release(made.node, handle), guest.remove(kUnlink, dir.node, std::format("made{}", round % 10));
+            guest.setattr(file.node, 8, 6);    // cut to what it is
+            for (const auto node : {file.node, one.node, made.node, dir.node})
+                if (node != 0) guest.forget(node);
+        }
+    }
+    const auto now = shape(out.get());
+    expect(now == Shape{{"file", "f outside"}}) << said(now);
+}};
+
+// What the server keeps open for later is no hindrance: a directory whose files and directories were just read takes another name,
+// and goes.
+UTest Xfs__ADirectoryThatWasReadIsRenamedAndRemoved{"Xfs.ADirectoryThatWasReadIsRenamedAndRemoved", tag{"serve"}, clause{"XFS-SERVE"}, [] {
+    const auto shared = scratch("renamed");
+    for (const auto* path : {"a/b/c/file", "a/b/other", "a/top"}) write(shared.get(), path, "text");
+    serve::Server server {shared.get()};
+    Guest guest {server};
+    guest.init();
+    const auto a = guest.lookup(kRoot, "a"), b = guest.lookup(a.node, "b"), c = guest.lookup(b.node, "c");
+    const auto file = guest.lookup(c.node, "file"), other = guest.lookup(b.node, "other");
+    expect(guest.content(file.node) == std::string{"text"} && guest.content(other.node) == std::string{"text"});
+    expect(eq(guest.list(c.node).size(), std::size_t{3}));
+    expect(eq(guest.rename(kRoot, "a", kRoot, "z"), 0));
+    expect(there(shared.get(), "z/b/c/file") && !there(shared.get(), "a"));
+    expect(guest.content(file.node) == std::string{"text"} && eq(guest.list(c.node).size(), std::size_t{3}));
+    // The person who has the directory does the same beside it.
+    rename_at(shared.get(), "z", "y");
+    const auto y = guest.lookup(kRoot, "y"), again = guest.lookup(y.node, "b");
+    expect(eq(guest.list(again.node).size(), std::size_t{4}));
+    expect(eq(guest.remove(kUnlink, guest.lookup(again.node, "c").node, "file"), 0) && eq(guest.remove(kRmdir, again.node, "c"), 0));
+    expect(eq(guest.remove(kUnlink, again.node, "other"), 0) && eq(guest.remove(kRmdir, y.node, "b"), 0));
+    expect(!there(shared.get(), "y/b"));
+}};
+
 UTest Xfs__AHundredThousandFilesAreOpenedOneAfterAnother{"Xfs.AHundredThousandFilesAreOpenedOneAfterAnother", tag{"serve"}, clause{"XFS-SERVE-MANY"}, [] {
     const auto shared = scratch("many");
     constexpr int kDirectories = 100, kFiles = 1000;

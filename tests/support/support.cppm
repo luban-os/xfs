@@ -224,6 +224,51 @@ Dir scratch(std::string_view name) {
     return open(base, path);
 }
 
+// Somebody else at work in a directory: what has a name there changes places with a link of theirs. Again and again; or once,
+// as soon as something is so, and for good.
+class Swapping {
+public:
+    Swapping(kal_dir in, std::string name, std::string link, std::function<bool()> once_that = {})
+        : in_(in), name_(std::move(name)), link_(std::move(link)), who_([this, once_that = std::move(once_that)] {
+              while (once_that && !done_)
+                  if (once_that()) {
+                      static_cast<void>(put_link());
+                      return;
+                  }
+              while (!done_)
+                  if (put_link()) put_back();
+          }) {}
+    ~Swapping() {
+        done_ = true;
+        who_.join();
+    }
+
+private:
+    bool rename(const std::string& from, const std::string& to) const {
+        return kal_fs_rename(in_, from.data(), from.size(), in_, to.data(), to.size()) == kal_ok;
+    }
+    // One of the two may be refused where somebody has it open.
+    bool put_link() const {
+        if (!rename(name_, kAside)) return false;
+        if (rename(link_, name_)) return true;
+        put(kAside, name_);
+        return false;
+    }
+    void put_back() const {
+        put(name_, link_);
+        put(kAside, name_);
+    }
+    void put(const std::string& from, const std::string& to) const {
+        while (!rename(from, to)) std::this_thread::yield();
+    }
+
+    inline static const std::string kAside {"aside"};
+    kal_dir           in_;
+    std::string       name_, link_;
+    std::atomic<bool> done_ { false };
+    std::thread       who_;
+};
+
 // Everything in a directory: `d` for a directory, `f <bytes>` (`x` when it may be executed), `l <target>`.
 using Shape = std::map<std::string, std::string>;
 

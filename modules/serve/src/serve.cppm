@@ -2,7 +2,8 @@
 // whoever carries them -- a device of a virtual machine, a kernel's own connection -- is not known here.
 //
 // What is sent is not trusted: every length is checked, a name is one part of a path, and nothing is
-// opened through a link, so that nothing outside the directory given is reached.
+// opened through a link, so that nothing outside the directory given is reached. Nor is who else writes in
+// the directory: a directory is opened from the one above it (luban.xfs.names).
 export module luban.xfs.serve;
 
 import std;
@@ -18,7 +19,7 @@ struct Options {
     bool          read_only { false };
     std::uint32_t user { 0 };            // whom every file is said to belong to
     std::uint32_t group { 0 };
-    std::size_t   open_files { 256 };    // files held open between requests
+    std::size_t   open_files { 256 };    // files held open between requests, and a fourth as many directories
     std::uint32_t largest_write { 1 << 17 };
 };
 
@@ -43,6 +44,8 @@ private:
 }  // namespace luban::xfs::serve
 
 module :private;
+
+import luban.xfs.names;
 
 namespace luban::xfs::serve {
 
@@ -194,7 +197,6 @@ constexpr std::uint32_t kNoOpenSupport = 1u << 17, kNoOpendirSupport = 1u << 24;
 constexpr std::uint32_t kForGood = 1'000'000'000;    // seconds an unchanging answer holds
 constexpr std::uint64_t kRoot = 1;
 constexpr std::size_t kNameLimit = 255;
-constexpr std::size_t kPiece = 960;                  // bytes of a path given to openkal at once
 constexpr std::size_t kHandles = 1 << 20;            // open handles, and files kept for names that went
 constexpr std::size_t kPinned = 4096;
 constexpr std::size_t kListings = 64;                // listings kept of directories read without a handle
@@ -300,6 +302,7 @@ Reply with(const T& value) {
 
 int errno_of(int condition) {
     switch (condition) {
+        case kal_ok:                return 0;
         case kal_err_not_found:     return e_noent;
         case kal_err_exists:        return e_exist;
         case kal_err_no_space:      return e_nospc;
@@ -317,38 +320,10 @@ int errno_of(int condition) {
 
 // --- The directory --------------------------------------------------------------------------------
 
-// A directory and a name openkal takes, for a path of any length.
-struct Place {
-    kal_dir          dir {};
-    std::string_view name;
-    bool             opened { false };
-    Place() = default;
-    Place(const Place&) = delete;
-    ~Place() {
-        if (opened) kal::fs::close(dir);
-    }
-    int find(kal_dir root, std::string_view path) {
-        dir  = root;
-        name = path.empty() ? std::string_view{"."} : path;
-        const auto limit = std::min<std::size_t>(kPiece, kal_fs_max_name());
-        while (name.size() > limit) {
-            const auto cut = name.rfind('/', limit);
-            if (cut == name.npos || cut == 0) return kal_err_invalid;
-            kal_dir next {};
-            if (const int e = kal_fs_open_dir(dir, name.data(), cut, &next)) return e;
-            if (opened) kal::fs::close(dir);
-            dir = next, opened = true;
-            name.remove_prefix(cut + 1);
-        }
-        return kal_ok;
-    }
-};
-
-int look(kal_dir root, std::string_view path, kal_node_info& info) {
-    Place at;
-    if (const int e = at.find(root, path)) return e;
+// What a name of a directory is: itself, and not what a link leads to.
+int look(kal_dir in, std::string_view name, kal_node_info& info) {
     info = kal::fs::info_for_caller();
-    const int e = kal_fs_info(at.dir, at.name.data(), at.name.size(), kal::fs::no_resolve, kal::fs::field::all, &info);
+    const int e = kal_fs_info(in, name.data(), name.size(), kal::fs::no_resolve, kal::fs::field::all, &info);
     if (e == kal_ok && info.kind == kal_node_absent) return kal_err_not_found;
     return e;
 }
@@ -381,6 +356,53 @@ Identity identity_of(const kal_node_info& info) {
     return {info.identity[0], info.identity[1]};
 }
 
+// A directory that is open; the one that is served is the caller's.
+struct OpenedDirectory {
+    kal_dir  dir {};
+    Identity identity {};
+    bool     lent { false };
+    OpenedDirectory(kal_dir d, Identity i, bool l) : dir(d), identity(i), lent(l) {}
+    OpenedDirectory(const OpenedDirectory&) = delete;
+    ~OpenedDirectory() {
+        if (!lent) kal::fs::close(dir);
+    }
+};
+using HeldDirectory = std::shared_ptr<const OpenedDirectory>;
+
+// The last used of some that are open, by their nodes.
+template <class Held>
+class Recent {
+public:
+    Held find(std::uint64_t id) {
+        const auto at = by_node_.find(id);
+        if (at == by_node_.end()) return {};
+        order_.splice(order_.begin(), order_, at->second);
+        return at->second->second;
+    }
+    void keep(std::uint64_t id, Held held, std::size_t most) {
+        forget(id);
+        if (most == 0) return;
+        order_.emplace_front(id, std::move(held));
+        by_node_[id] = order_.begin();
+        while (order_.size() > most) {
+            by_node_.erase(order_.back().first);
+            order_.pop_back();
+        }
+    }
+    void forget(std::uint64_t id) {
+        const auto at = by_node_.find(id);
+        if (at == by_node_.end()) return;
+        order_.erase(at->second);
+        by_node_.erase(at);
+    }
+    void clear() { order_.clear(), by_node_.clear(); }
+    std::size_t size() const { return order_.size(); }
+
+private:
+    std::list<std::pair<std::uint64_t, Held>>                            order_;
+    std::unordered_map<std::uint64_t, typename decltype(order_)::iterator> by_node_;
+};
+
 struct Listed {
     std::string   name;
     std::uint64_t ino;
@@ -397,17 +419,18 @@ struct Handle {
 }  // namespace
 
 struct Server::State {
-    kal_dir  root {};
-    Options  options;
+    kal_dir       root {};
+    HeldDirectory top;
+    Options       options;
 
     // Names are made, moved and removed by one request at a time, and not while one is being walked.
     std::shared_mutex names;
-    mutable std::mutex table;    // the four below
+    mutable std::mutex table;    // the five below
     std::unordered_map<std::uint64_t, Node>                       nodes;
     std::map<std::pair<std::uint64_t, std::string>, std::uint64_t> children;
     std::unordered_map<std::uint64_t, Handle>                     handles;
-    std::list<std::pair<std::uint64_t, Held>>                     open_files;    // the last used first
-    std::unordered_map<std::uint64_t, decltype(open_files)::iterator> found;
+    Recent<Held>                                                  open_files;
+    Recent<HeldDirectory>                                         open_directories;
     std::uint64_t next_node { kRoot + 1 };
     std::uint64_t next_handle { 1 };
     std::size_t   pinned { 0 };
@@ -419,7 +442,7 @@ struct Server::State {
 
     void reset() {
         const std::lock_guard guard {table};
-        nodes.clear(), children.clear(), handles.clear(), open_files.clear(), found.clear(), listings.clear();
+        nodes.clear(), children.clear(), handles.clear(), open_files.clear(), open_directories.clear(), listings.clear();
         nodes.emplace(kRoot, Node{0, "", 1});
         pinned = 0;
         without_open = without_opendir = false;
@@ -427,87 +450,109 @@ struct Server::State {
 
     bool writable_allowed() const { return !options.unchanging && !options.read_only; }
 
-    // --- paths ------------------------------------------------------------------------------------
+    // --- names ------------------------------------------------------------------------------------
 
-    // The path of a node, from the directory served. Nothing for a node that is not there.
-    std::optional<std::string> path_of(std::uint64_t id) {
-        std::vector<std::string_view> parts;
+    // The names on the way to a node, from its own up, and their nodes. Nothing for one that is not there.
+    std::optional<std::vector<std::pair<std::uint64_t, std::string>>> way_to(std::uint64_t id) {
+        std::vector<std::pair<std::uint64_t, std::string>> out;
         const std::lock_guard guard {table};
-        std::size_t length = 0;
-        for (auto at = id; at != kRoot;) {
-            const auto node = nodes.find(at);
-            if (node == nodes.end() || node->second.gone || parts.size() > 4096) return std::nullopt;
-            parts.push_back(node->second.name);
-            length += node->second.name.size() + 1;
-            at = node->second.parent;
-        }
-        std::string out;
-        out.reserve(length);
-        for (const auto part : std::views::reverse(parts)) {
-            if (!out.empty()) out += '/';
-            out += part;
+        while (id != kRoot) {
+            const auto node = nodes.find(id);
+            if (node == nodes.end() || node->second.gone || out.size() > 4096) return std::nullopt;
+            out.emplace_back(id, node->second.name);
+            id = node->second.parent;
         }
         return out;
     }
 
-    // Zero when every directory on the way to `path` is a directory and no link: what is opened by
-    // that path is then beneath the directory served. An unchanging one was checked when it was found.
-    int walkable(std::string_view path) const {
-        if (options.unchanging) return 0;
-        for (auto end = path.find('/'); end != path.npos; end = path.find('/', end + 1)) {
+    HeldDirectory kept_open(std::uint64_t id) {
+        const std::lock_guard guard {table};
+        return open_directories.find(id);
+    }
+
+    // The directory a node is, from the one above it: the one that has its name there, whoever put what there
+    // meanwhile. One that is kept open is taken where it still has the name; of an unchanging tree it has.
+    std::pair<int, HeldDirectory> directory_of(std::uint64_t id) {
+        const auto way = way_to(id);
+        if (!way) return {e_noent, {}};
+        auto here = top;
+        auto left = way->size();
+        for (std::size_t i = 0; options.unchanging && i < way->size(); ++i)
+            if (auto kept = kept_open((*way)[i].first)) {
+                here = std::move(kept), left = i;
+                break;
+            }
+        for (const auto& [node, name] : std::views::reverse(*way | std::views::take(left))) {
             kal_node_info info;
-            if (const int e = look(root, path.substr(0, end), info)) return errno_of(e);
-            if (info.kind != kal_node_directory) return info.kind == kal_node_link ? e_loop : e_notdir;
+            const int e = look(here->dir, name, info);
+            if (e != kal_ok) return {errno_of(e), {}};
+            if (info.kind != kal_node_directory) return {info.kind == kal_node_link ? e_loop : e_notdir, {}};
+            const auto identity = identity_of(info);
+            if (auto kept = kept_open(node); kept && identity != Identity{} && kept->identity == identity) {
+                here = std::move(kept);
+                continue;
+            }
+            kal_dir opened {};
+            if (const int wrong = names::open_directory(here->dir, name, &opened)) return {errno_of(wrong), {}};
+            info = kal::fs::info_for_caller();
+            const bool known = kal_fs_info(opened, ".", 1, 0, kal::fs::field::identity, &info) == kal_ok;
+            here = std::make_shared<const OpenedDirectory>(opened, known ? identity_of(info) : Identity{}, false);
+            const std::lock_guard guard {table};
+            if (nodes.contains(node)) open_directories.keep(node, here, options.open_files / 4);
         }
-        return 0;
+        return {0, here};
     }
 
     struct Found {
         int           error { 0 };
-        std::string   path;
+        HeldDirectory in {};
+        std::string   name {};
         kal_node_info info {};
     };
 
-    // A node, what it is now, and the way to it.
+    // A node and what it is now, by the name it has in the directory it is in.
     Found node_now(std::uint64_t id) {
-        Found out;
-        const auto path = path_of(id);
-        if (!path) return {e_noent};
-        out.path = *path;
-        if ((out.error = walkable(out.path)) != 0) return out;
-        if (const int e = look(root, out.path, out.info)) out.error = errno_of(e);
+        Found out {0, top, "."};
+        if (id != kRoot) {
+            std::uint64_t parent = 0;
+            {
+                const std::lock_guard guard {table};
+                const auto node = nodes.find(id);
+                if (node == nodes.end() || node->second.gone) return {e_noent};
+                parent = node->second.parent, out.name = node->second.name;
+            }
+            std::tie(out.error, out.in) = directory_of(parent);
+            if (out.error) return out;
+        }
+        if (const int e = look(out.in->dir, out.name, out.info)) out.error = errno_of(e);
         return out;
     }
 
-    // The path a name in a directory would have; the name is one part, and the directory is one.
+    // A name in a directory, whether anything has it or not; it is one part of a path.
     Found child(std::uint64_t parent, const std::optional<std::string>& name) {
         if (!name) return {e_inval};
         if (name->size() > kNameLimit) return {e_nametoolong};
         if (name->empty() || *name == "." || *name == ".." || name->find('/') != name->npos) return {e_inval};
-        auto at = node_now(parent);
-        if (at.error) return at;
-        if (at.info.kind != kal_node_directory) return {e_notdir};
-        Found out;
-        out.path = at.path.empty() ? *name : at.path + "/" + *name;
-        if (const int error = leads_elsewhere(parent, at.path, *name)) return {error};
-        return out;
+        auto [error, in] = directory_of(parent);
+        if (error) return {error == e_loop ? e_notdir : error};
+        if ((error = leads_elsewhere(*in, *name)) != 0) return {error};
+        return {0, std::move(in), *name};
     }
 
     // A volume may take a backslash for a separator besides `/`, and a name with one in it is then a path,
     // walked through whatever stands at its first part, a link included. Such a name is taken when the
     // directory lists it whole, which a volume that reads it as a path never does, or when nothing is there
     // to walk through.
-    int leads_elsewhere(std::uint64_t parent, const std::string& above, std::string_view name) {
+    int leads_elsewhere(const OpenedDirectory& in, std::string_view name) {
         const auto cut = name.find('\\');
         if (cut == name.npos) return 0;
         std::vector<Listed> listed;
-        if (const int error = listing_of(parent, listed)) return error;
+        if (const int error = names_in(in.dir, listed)) return error;
         if (std::ranges::contains(listed, name, &Listed::name)) return 0;
         const auto first = name.substr(0, cut);
         if (first.empty() || first == "." || first == "..") return e_inval;
         kal_node_info info;
-        const auto there = above.empty() ? std::string{first} : above + "/" + std::string{first};
-        return look(root, there, info) == kal_err_not_found ? 0 : e_inval;
+        return look(in.dir, first, info) == kal_err_not_found ? 0 : e_inval;
     }
 
     // --- what is said of a node -------------------------------------------------------------------
@@ -566,7 +611,7 @@ struct Server::State {
             const auto parent = at->second.parent;
             const auto known = children.find({parent, at->second.name});
             if (known != children.end() && known->second == id) children.erase(known);
-            close_cached(id);
+            open_files.forget(id), open_directories.forget(id);
             listings.remove_if([id](const auto& held) { return held.first == id; });
             nodes.erase(at);
             const auto above = nodes.find(parent);
@@ -586,13 +631,6 @@ struct Server::State {
 
     // --- open files ---------------------------------------------------------------------------------
 
-    void close_cached(std::uint64_t id) {    // under `table`
-        const auto at = found.find(id);
-        if (at == found.end()) return;
-        open_files.erase(at->second);
-        found.erase(at);
-    }
-
     // The open file of a node: the one kept for it, or one opened now.
     std::pair<int, Held> file_of(std::uint64_t id, bool writing) {
         {
@@ -600,33 +638,21 @@ struct Server::State {
             const auto node = nodes.find(id);
             if (node == nodes.end()) return {e_noent, {}};
             if (node->second.pinned && (!writing || node->second.pinned->writable)) return {0, node->second.pinned};
-            const auto at = found.find(id);
-            if (at != found.end() && (!writing || at->second->second->writable)) {
-                open_files.splice(open_files.begin(), open_files, at->second);
-                return {0, at->second->second};
-            }
+            if (auto held = open_files.find(id); held && (!writing || held->writable)) return {0, held};
         }
         const auto now = node_now(id);
         if (now.error) return {now.error, {}};
         if (now.info.kind != kal_node_file)
             return {now.info.kind == kal_node_directory ? e_isdir : now.info.kind == kal_node_link ? e_loop : e_perm, {}};
-        Place at;
-        if (const int e = at.find(root, now.path)) return {errno_of(e), {}};
         auto flags = kal::fs::open::read;
         if (writing) flags = flags | kal::fs::open::write;
         kal_file file {};
-        if (const int e = kal::fs::open_file(at.dir, at.name.data(), at.name.size(), flags, &file)) return {errno_of(e), {}};
+        const int e = options.unchanging ? kal::fs::open_file(now.in->dir, now.name.data(), now.name.size(), flags, &file)
+                                         : names::open_file(now.in->dir, now.name, flags, &file);
+        if (e != kal_ok) return {errno_of(e), {}};
         auto held = std::make_shared<Opened>(file, writing);
         const std::lock_guard guard {table};
-        close_cached(id);
-        if (options.open_files > 0) {
-            open_files.emplace_front(id, held);
-            found[id] = open_files.begin();
-            while (open_files.size() > options.open_files) {
-                found.erase(open_files.back().first);
-                open_files.pop_back();
-            }
-        }
+        open_files.keep(id, held, options.open_files);
         return {0, held};
     }
 
@@ -635,9 +661,9 @@ struct Server::State {
         std::uint64_t id = 0;
         {
             const std::lock_guard guard {table};
-            // Where an open file keeps its name from going, none is held over a removal.
+            // Where what is open keeps its name from going, nothing is held over a removal.
             if (!kal::fs::has(root, kal::fs::remove_open)) {
-                open_files.clear(), found.clear();
+                open_files.clear(), open_directories.clear();
                 return 0;
             }
             const auto known = children.find({parent, name});
@@ -651,7 +677,7 @@ struct Server::State {
         if (error == e_acces) std::tie(error, held) = file_of(id, false);
         if (error) return error;
         const std::lock_guard guard {table};
-        close_cached(id);
+        open_files.forget(id);
         const auto node = nodes.find(id);
         if (node == nodes.end() || node->second.opens == 0) return 0;
         node->second.pinned = std::move(held);
@@ -665,7 +691,7 @@ struct Server::State {
         const auto id = known->second;
         children.erase(known);
         nodes.at(id).gone = true;
-        close_cached(id);
+        open_files.forget(id), open_directories.forget(id);
     }
 
     std::uint64_t new_handle(std::uint64_t id, bool writable, bool directory) {
@@ -718,7 +744,7 @@ struct Server::State {
         const auto at = child(header.node, name);
         if (at.error) return fault(at.error);
         kal_node_info info;
-        const int e = look(root, at.path, info);
+        const int e = look(at.in->dir, at.name, info);
         // Not there, for good: kept like any other answer about an unchanging directory.
         if (e == kal_err_not_found && options.unchanging) return with(EntryOut{0, 0, kForGood, 0, 0, 0, {}});
         if (e) return fault(errno_of(e));
@@ -766,30 +792,37 @@ struct Server::State {
         const auto now = node_now(header.node);
         if (now.error && !(asked.valid & kSetHandle)) return fault(now.error);
         const bool is_link = !now.error && now.info.kind == kal_node_link;
-        Place at;
-        if (!now.error)
-            if (const int e = at.find(root, now.path)) return fault(errno_of(e));
-        if ((asked.valid & kSetMode) && !now.error && now.info.kind == kal_node_file && !is_link
-            && kal::fs::has(root, kal::fs::executable)) {
+        if ((asked.valid & kSetMode) && !now.error && now.info.kind == kal_node_file && kal::fs::has(root, kal::fs::executable)) {
             const int run = (asked.mode & 0111) ? 1 : 0;
-            if (const int e = kal_fs_set_executable_at(at.dir, at.name.data(), at.name.size(), run)) return fault(errno_of(e));
+            if (const int e = kal_fs_set_executable_at(now.in->dir, now.name.data(), now.name.size(), run)) return fault(errno_of(e));
         }
         if ((asked.valid & (kSetMtime | kSetMtimeNow)) && !is_link) {
             const auto ns = (asked.valid & kSetMtimeNow) ? static_cast<std::uint64_t>(std::chrono::duration_cast<
                                 std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count())
                                                          : asked.mtime * 1'000'000'000 + asked.mtimensec;
             if (now.error) return fault(now.error);
-            if (const int e = kal_fs_set_modified_at(at.dir, at.name.data(), at.name.size(), ns)) return fault(errno_of(e));
+            if (const int error = set_modified(header.node, now, ns)) return fault(error);
         }
         kal_node_info info = kal::fs::info_for_caller();
         if (now.error) {
             const auto [error, file] = file_of(header.node, false);
             if (error) return fault(error);
             if (const int e = kal_fs_file_info(file->file, kal::fs::field::all, &info)) return fault(errno_of(e));
-        } else if (const int e = look(root, now.path, info)) {
+        } else if (const int e = look(now.in->dir, now.name, info)) {
             return fault(errno_of(e));
         }
         return with(AttrOut{0, 0, 0, attr_of(info, header.node)});
+    }
+
+    // A time is given to what is open where that is a way: a name may be a link by now.
+    int set_modified(std::uint64_t id, const Found& now, std::uint64_t ns) {
+        if (now.info.kind == kal_node_directory) {
+            const auto [error, held] = directory_of(id);
+            return error ? error : errno_of(kal_fs_set_modified_at(held->dir, ".", 1, ns));
+        }
+        const auto [error, file] = file_of(id, false);
+        if (!error && kal_fs_set_modified(file->file, ns) == kal_ok) return 0;
+        return errno_of(kal_fs_set_modified_at(now.in->dir, now.name.data(), now.name.size(), ns));
     }
 
     Reply do_readlink(const InHeader& header) {
@@ -797,11 +830,9 @@ struct Server::State {
         const auto now = node_now(header.node);
         if (now.error) return fault(now.error);
         if (now.info.kind != kal_node_link) return fault(e_inval);
-        Place at;
-        if (const int e = at.find(root, now.path)) return fault(errno_of(e));
         Reply out;
         out.body.resize(4096);
-        const auto n = kal_fs_link_read(at.dir, at.name.data(), at.name.size(), out.body.data(), out.body.size());
+        const auto n = kal_fs_link_read(now.in->dir, now.name.data(), now.name.size(), out.body.data(), out.body.size());
         if (n < 0) return fault(errno_of(static_cast<int>(-n)));
         if (static_cast<std::size_t>(n) > out.body.size()) return fault(e_nametoolong);
         out.body.resize(static_cast<std::size_t>(n));
@@ -825,32 +856,29 @@ struct Server::State {
 
     // Makes a name that is not there: a file, a directory or a link.
     Reply made(const InHeader& header, const std::optional<std::string>& name,
-               const std::function<int(const Place&)>& make) {
+               const std::function<int(kal_dir in, const std::string& name)>& make) {
         if (!writable_allowed()) return fault(e_rofs);
         const auto at = child(header.node, name);
         if (at.error) return fault(at.error);
-        Place to;
-        if (const int e = to.find(root, at.path)) return fault(errno_of(e));
-        if (const int e = make(to)) return fault(errno_of(e));
+        if (const int e = make(at.in->dir, at.name)) return fault(errno_of(e));
         kal_node_info info;
-        if (const int e = look(root, at.path, info)) return fault(errno_of(e));
+        if (const int e = look(at.in->dir, at.name, info)) return fault(errno_of(e));
         return entry_of(header.node, *name, info);
     }
 
-    int create_file(const Place& to, std::uint32_t mode, bool exclusive) {
+    int create_file(kal_dir in, const std::string& name, std::uint32_t mode, bool exclusive) {
+        kal_node_info info;
+        const int there = look(in, name, info);
+        if (there != kal_ok && there != kal_err_not_found) return there;
+        // A link of that name is none to write through.
+        if (there == kal_ok && info.kind != kal_node_file) return kal_err_exists;
         auto flags = kal::fs::open::write | kal::fs::open::create;
         if (exclusive) flags = flags | kal::fs::open::exclusive;
-        kal_node_info info;
-        const int there = look(to.dir, to.name, info);
-        if (there != kal_ok && there != kal_err_not_found) return there;
-        const bool was_there = there == kal_ok;
-        // A link of that name would be written through.
-        if (was_there && info.kind != kal_node_file) return kal_err_exists;
         kal_file file {};
-        if (const int e = kal::fs::open_file(to.dir, to.name.data(), to.name.size(), flags, &file)) return e;
+        if (const int e = names::open_file(in, name, flags, &file)) return e;
         kal::fs::close(file);
-        if (!was_there && (mode & 0111) && kal::fs::has(root, kal::fs::executable))
-            return kal_fs_set_executable_at(to.dir, to.name.data(), to.name.size(), 1);
+        if (there != kal_ok && (mode & 0111) && kal::fs::has(root, kal::fs::executable))
+            return kal_fs_set_executable_at(in, name.data(), name.size(), 1);
         return kal_ok;
     }
 
@@ -859,8 +887,8 @@ struct Server::State {
         if (!in.take(asked)) return fault(e_inval);
         const std::unique_lock guard {names};
         const auto name = in.text(kNameLimit + 1);
-        auto reply = made(header, name, [&](const Place& to) {
-            return create_file(to, asked.mode, (asked.flags & 0200) != 0);    // O_EXCL
+        auto reply = made(header, name, [&](kal_dir in, const std::string& one) {
+            return create_file(in, one, asked.mode, (asked.flags & 0200) != 0);    // O_EXCL
         });
         if (reply.error) return reply;
         EntryOut entry;
@@ -880,23 +908,22 @@ struct Server::State {
         if (header.opcode == Op::mkdir) {
             MkdirIn asked;
             if (!in.take(asked)) return fault(e_inval);
-            return made(header, in.text(kNameLimit + 1), [](const Place& to) {
-                return kal_fs_mkdir(to.dir, to.name.data(), to.name.size());
-            });
+            return made(header, in.text(kNameLimit + 1),
+                        [](kal_dir to, const std::string& name) { return kal_fs_mkdir(to, name.data(), name.size()); });
         }
         if (header.opcode == Op::mknod) {
             MknodIn asked;
             if (!in.take(asked)) return fault(e_inval);
             if ((asked.mode & 0170000) != 0100000 && (asked.mode & 0170000) != 0) return fault(e_perm);
             return made(header, in.text(kNameLimit + 1),
-                        [&](const Place& to) { return create_file(to, asked.mode, true); });
+                        [&](kal_dir to, const std::string& name) { return create_file(to, name, asked.mode, true); });
         }
         const auto name = in.text(kNameLimit + 1);
         const auto target = in.text(4096);
         if (!target || target->empty()) return fault(e_inval);
         if (!kal::fs::has(root, kal::fs::make_links)) return fault(e_perm);
-        return made(header, name, [&](const Place& to) {
-            return kal_fs_link_create(to.dir, to.name.data(), to.name.size(), target->data(), target->size(), 0);
+        return made(header, name, [&](kal_dir to, const std::string& one) {
+            return kal_fs_link_create(to, one.data(), one.size(), target->data(), target->size(), 0);
         });
     }
 
@@ -908,10 +935,8 @@ struct Server::State {
         const auto from = node_now(asked.node);
         if (from.error) return fault(from.error);
         if (!kal::fs::has(root, kal::fs::hard_links)) return fault(e_perm);
-        return made(header, name, [&](const Place& to) {
-            Place old;
-            if (const int e = old.find(root, from.path)) return e;
-            return kal_fs_hard_link(old.dir, old.name.data(), old.name.size(), to.dir, to.name.data(), to.name.size());
+        return made(header, name, [&](kal_dir to, const std::string& one) {
+            return kal_fs_hard_link(from.in->dir, from.name.data(), from.name.size(), to, one.data(), one.size());
         });
     }
 
@@ -922,14 +947,12 @@ struct Server::State {
         const auto at = child(header.node, name);
         if (at.error) return fault(at.error);
         kal_node_info info;
-        if (const int e = look(root, at.path, info)) return fault(errno_of(e));
+        if (const int e = look(at.in->dir, at.name, info)) return fault(errno_of(e));
         const bool directory = info.kind == kal_node_directory;
         if (header.opcode == Op::rmdir && !directory) return fault(e_notdir);
         if (header.opcode == Op::unlink && directory) return fault(e_isdir);
         if (const int error = keep_open(header.node, *name)) return fault(error);
-        Place to;
-        if (const int e = to.find(root, at.path)) return fault(errno_of(e));
-        if (const int e = kal_fs_remove(to.dir, to.name.data(), to.name.size())) return fault(errno_of(e));
+        if (const int e = kal_fs_remove(at.in->dir, at.name.data(), at.name.size())) return fault(errno_of(e));
         const std::lock_guard held {table};
         name_went(header.node, *name);
         return {};
@@ -953,17 +976,14 @@ struct Server::State {
         if (from.error) return fault(from.error);
         if (to.error) return fault(to.error);
         kal_node_info info;
-        if (const int e = look(root, from.path, info)) return fault(errno_of(e));
+        if (const int e = look(from.in->dir, from.name, info)) return fault(errno_of(e));
         kal_node_info other;
-        const bool taken = look(root, to.path, other) == kal_ok;
-        // Nobody but this server's own requests make names, and they wait: the look holds.
+        const bool taken = look(to.in->dir, to.name, other) == kal_ok;
+        // This server's own requests that make names wait: the look holds unless somebody else writes here too.
         if (taken && (asked.flags & 1)) return fault(e_exist);
-        if (from.path == to.path) return {};
+        if (header.node == asked.directory && *a == *b) return {};
         if (const int error = keep_open(asked.directory, *b)) return fault(error);
-        Place x, y;
-        if (const int e = x.find(root, from.path)) return fault(errno_of(e));
-        if (const int e = y.find(root, to.path)) return fault(errno_of(e));
-        if (const int e = kal_fs_rename(x.dir, x.name.data(), x.name.size(), y.dir, y.name.data(), y.name.size()))
+        if (const int e = kal_fs_rename(from.in->dir, from.name.data(), from.name.size(), to.in->dir, to.name.data(), to.name.size()))
             return fault(errno_of(e));
         const std::lock_guard held {table};
         name_went(asked.directory, *b);
@@ -1083,14 +1103,14 @@ struct Server::State {
     }
 
     int listing_of(std::uint64_t id, std::vector<Listed>& out) {
-        const auto now = node_now(id);
-        if (now.error) return now.error;
-        if (now.info.kind != kal_node_directory) return e_notdir;    // a link there would be followed
-        Place at;
-        if (const int e = at.find(root, now.path)) return errno_of(e);
-        kal_dir dir {};
-        if (const int e = kal_fs_open_dir(at.dir, at.name.data(), at.name.size(), &dir)) return errno_of(e);
+        const auto [error, held] = directory_of(id);
+        if (error) return error == e_loop ? e_notdir : error;
         out = {{".", id, 4}, {"..", id, 4}};
+        return names_in(held->dir, out);
+    }
+
+    // The names of a directory that is open, after what is in `out`.
+    static int names_in(kal_dir dir, std::vector<Listed>& out) {
         kal_uintptr iter = 0;
         int error = kal_fs_list_begin(dir, &iter);
         std::array<char, 4096> name;
@@ -1108,7 +1128,6 @@ struct Server::State {
             const auto ino = (info.present & kal::fs::field::identity) ? info.identity[1] : ~std::uint64_t{0};
             if (type != 0) out.push_back({std::string{text}, ino, type});
         }
-        kal::fs::close(dir);
         return error == kal_ok ? 0 : errno_of(error);
     }
 
@@ -1245,6 +1264,7 @@ struct Server::State {
 
 Server::Server(kal_dir directory, const Options& options) : state_(std::make_shared<State>()) {
     state_->root    = directory;
+    state_->top     = std::make_shared<const OpenedDirectory>(directory, Identity{}, true);
     state_->options = options;
     state_->reset();
 }

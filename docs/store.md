@@ -144,3 +144,12 @@ could not hold. An item that begins with `!` takes what it names out of its list
 The name of a laid out version is its tree, followed where not all of it is shown by `-` and 16 hex digits
 of the SHA-256 of the names left out. Collecting removes those that no branch reads, and they are made again
 when asked for.
+
+## Directories others write into
+
+A directory that is recorded or written into, and a working directory, may be changed by others at any time, who may
+put a link where a directory or a file was. Each directory on the way to a name is opened from the one above it and is
+the one that has its name there; a file is opened the same way. What a link leads to is not read, written or removed.
+
+One exception is openkal's: the right to execute is set by a name alone. Whoever puts a link in the place of a new file
+between the look at it and that setting gives the right to a file the link leads to, and nothing else.
