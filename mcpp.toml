@@ -1,4 +1,4 @@
-# xfs: the versions of a directory (README.md). The root is the library `luban.xfs` and its tests.
+# xfs: the versions of a directory (README.md): one library, `luban.xfs`, and its tests.
 [package]
 namespace   = "luban"
 name        = "xfs"
@@ -6,9 +6,6 @@ version     = "0.1.0"
 description = "The versions of a directory: record, branch, list what changed, merge"
 license     = "Apache-2.0"
 repo        = "https://github.com/luban-os/xfs"
-
-[workspace]
-members = ["modules/names", "modules/serve"]
 
 [workspace.package]
 mcpp = ">=2026.12.13.1"
@@ -32,7 +29,6 @@ discover = ["tests/**/*.cpp", "!tests/support/**"]
 [dependencies]
 # 0.27.4: a directory whose changes are kept apart, and when a node was changed.
 mcpplibs.openkal = ">=0.27.4, <0.28.0"
-luban.xfs-names  = { path = "modules/names" }
 
 [target.linux.dependencies]
 mcpplibs.openkal-linux = ">=0.28.7, <0.29.0"
@@ -51,4 +47,3 @@ platform = "openkal-platform@0.33.14"
 mcpplibs.mtest = "0.11.6"
 # What the test programs share (tests/support).
 luban.xfs-test-support = { path = "tests/support" }
-luban.xfs-serve = { path = "modules/serve" }
