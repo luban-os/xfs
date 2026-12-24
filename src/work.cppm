@@ -68,6 +68,13 @@ struct Filter {
     explicit operator bool() const { return named && give && take_back; }
 };
 
+// A file that was given other contents than its version has: those, and what it was given from.
+struct GivenFile {
+    std::string path;
+    ContentId   from, as;
+    bool operator==(const GivenFile&) const = default;
+};
+
 // Where the histories and the working directories are.
 struct Place {
     std::shared_ptr<History>         history;
@@ -105,8 +112,8 @@ public:
     Way way() const;
     // Names of the version this volume could not hold: they are not there, and count as unchanged.
     const std::vector<std::string>& unplaced() const;
-    // The files that were given other contents than their version has.
-    std::vector<std::string> given() const;
+    // The files that were given other contents than their version has, by their paths.
+    std::vector<GivenFile> given() const;
 
     // At any time, without disturbing what runs in it. `since`: compared with that version, not with base().
     Result<Changes> changes(const std::optional<Version>& since = std::nullopt);
@@ -1149,9 +1156,9 @@ Result<WorkingDirectory> WorkingDirectory::open(const Place& place, const std::s
 kal_dir WorkingDirectory::directory() const { return state_ ? state_->files.get() : kal_dir{}; }
 const Version& WorkingDirectory::base() const { return state_->base; }
 Way WorkingDirectory::way() const { return state_->apart.laid.empty() ? Way::copy : Way::apart; }
-std::vector<std::string> WorkingDirectory::given() const {
+std::vector<GivenFile> WorkingDirectory::given() const {
     const std::scoped_lock held {state_->guard};
-    return state_->given | std::views::keys | std::ranges::to<std::vector<std::string>>();
+    return state_->given | std::views::transform([](const auto& one) { return GivenFile{one.first, one.second.from, one.second.as}; }) | std::ranges::to<std::vector>();
 }
 
 const std::vector<std::string>& WorkingDirectory::unplaced() const { return state_->lists.unplaced; }

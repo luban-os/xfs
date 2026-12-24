@@ -553,7 +553,9 @@ E2E Xfs__ABranchIsGivenOtherContents{"Xfs.ABranchIsGivenOtherContents", tag{"der
         expect(eq(read(in, ".env"), std::string{"A=<mark one>\nB=2\n"}));
         expect(eq(read(in, "plain"), std::string{"A=key-one\n"})) << "a file that is not named stays";
         expect(*hides.read == std::set<std::string>{".env", "sub/x.env"}) << "no other file is read for it";
-        expect(eq(work.given(), Lines{".env"})) << "and it is known which are not as their version has them";
+        const auto given = work.given();
+        expect(eq(given.size(), std::size_t{1}) && given.front() == xfs::GivenFile{".env", xfs::ContentId::of("A=key-one\nB=2\n"), xfs::ContentId::of("A=<mark one>\nB=2\n")})
+            << "and it is known which are not as their version has them, and how";
 
         // What was given and not touched is no change: not to look at, not to compare, not to commit.
         expect(must(work.changes()).changes.empty());
