@@ -1,0 +1,54 @@
+# xfs: the versions of a directory (README.md). The root is the library `luban.xfs` and its tests.
+[package]
+namespace   = "luban"
+name        = "xfs"
+version     = "0.1.0"
+description = "The versions of a directory: record, branch, list what changed, merge"
+license     = "Apache-2.0"
+repo        = "https://github.com/luban-os/xfs"
+
+[workspace]
+members = ["modules/names", "modules/serve"]
+
+[workspace.package]
+mcpp = ">=2026.12.13.1"
+
+# One toolchain everywhere, the one that also builds ok images.
+[workspace.toolchain]
+default = "llvm@23.1.3"
+
+[targets.xfs]
+kind = "lib"
+
+[build]
+sources = ["src/*.cppm"]
+
+[test]
+programs = "directory"
+discover = ["tests/**/*.cpp", "!tests/support/**"]
+
+# openkal is the only system interface; the implementation is chosen by the target, and an ok image
+# (`<arch>-openkal`) gets its own from its platform.
+[dependencies]
+# 0.27.4: a directory whose changes are kept apart, and when a node was changed.
+mcpplibs.openkal = ">=0.27.4, <0.28.0"
+luban.xfs-names  = { path = "modules/names" }
+
+[target.linux.dependencies]
+mcpplibs.openkal-linux = ">=0.28.7, <0.29.0"
+
+[target.macos.dependencies]
+mcpplibs.openkal-macos = ">=0.25.3, <0.26.0"
+
+[target.windows.dependencies]
+mcpplibs.openkal-windows = ">=0.24.1, <0.25.0"
+
+# The images' C library, runner and implementations: the group that holds openkal 0.27.4.
+[target.'cfg(os = "openkal")']
+platform = "openkal-platform@0.33.14"
+
+[dev-dependencies]
+mcpplibs.mtest = "0.11.6"
+# What the test programs share (tests/support).
+luban.xfs-test-support = { path = "tests/support" }
+luban.xfs-serve = { path = "modules/serve" }

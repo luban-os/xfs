@@ -2,51 +2,46 @@
 
 The versions of a directory: record what it holds, branch it, see what changed, merge it back.
 
-A part of [Luban OS](https://github.com/luban-os/luban), where every agent works on a branch of its own:
-your directory stays as it is until you take the changes. C++23, on
-[openkal](https://github.com/openkal-org/openkal).
+A part of [Luban OS](https://github.com/luban-os/luban), where an agent works on a branch and your directory stays as it
+is until you take the changes. C++23 modules over [openkal](https://github.com/openkal-org/openkal): one image runs on
+Linux, macOS and Windows.
 
-> **Status: being designed.** There is no code yet.
+> **Status: in development.** Interfaces may change.
 
-## What it does
-
-| | |
-|---|---|
-| record | a directory becomes a version: names, contents, the right to execute, and the times build tools go by |
-| branch | a version becomes a directory that can be written; the version does not change |
-| list | what is new, changed or gone in a branch, at any time |
-| merge | three ways, file by file and line by line; a conflict is a result, never a lost file |
-| hide | leave out of a branch what this program is not to see |
-| clean up | drop what no branch and no kept version needs |
-
-## What it does not
-
-- It is not a file system on a disk, and it does not see each read and write: it compares before and after.
-- It does not decide who may see what, or when to record. Whoever uses it does.
-- It does not replace git. Git works in a branch as anywhere and notices nothing.
-
-## Its parts
-
-| Part | What it is |
-|---|---|
-| `luban.xfs` | the library: contents, trees, versions, branches, merging |
-| `luban-overlay` | a small Linux program that makes a branch in two milliseconds; without it a copy does the same, slower |
-| `luban.xfs-serve` | the file service: gives a directory or a version to a virtual machine |
-
-## Where it stands
-
-```
-luban ──> xfs ──> openkal
+```cpp
+auto store = luban::xfs::Store::open(store_directory);          // import luban.xfs;
+auto scope = store->scope("project");
+auto first = scope->record(project_directory, "before");
+auto work  = scope->derive(first->version, "task-1");          // write in work->directory()
+auto done  = work->commit("the task");
+scope->write_back(done->version, project_directory, first->version);
 ```
 
-It knows nothing of [subos](https://github.com/luban-os/subos) (environments),
-[mvm](https://github.com/luban-os/mvm) (machines) or [ohal](https://github.com/luban-os/ohal) (devices);
-Luban puts them together.
+| Package | What it holds |
+|---|---|
+| `luban.xfs` | recording, branches, changes, merging, writing back, and collecting what nothing needs |
+| `luban.xfs-serve` (`modules/serve`) | answers to FUSE requests about a directory, as bytes |
+| `luban.xfs-names` (`modules/names`) | opening what has a name in a directory others write into, never through a link |
 
-## The name
+## What it is not
 
-This is not Linux's XFS. It installs no command that begins with `xfs_`, and its mounts are shown as
-`luban-xfs`.
+- Not a file system on a disk: it sees no read or write, it compares before and after. It is not Linux's XFS.
+- Not a judge: who may see what, and when to record, is decided by whoever uses it.
+- Not a replacement of git, which works in a branch and notices nothing.
+- Not a backup: owners, permissions but the right to execute, extended attributes, sockets, pipes and hard-link
+  relations are not held.
+
+## Documents
+
+[Architecture](docs/architecture.md) | [the store's format](docs/store.md) | [measured costs](docs/measurements.md)
+
+## Build and test
+
+```bash
+xlings install                          # the tools of .xlings.json
+mcpp test                               # natively
+mcpp test --target x86_64-openkal       # the same tests as an ok image
+```
 
 ## License
 

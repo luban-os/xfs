@@ -1,0 +1,384 @@
+// luban.xfs.writeback: a version written into an ordinary directory -- only when the directory still
+// is what the caller expects, and after what it holds has been recorded, so that it can be had again.
+export module luban.xfs.writeback;
+
+import std;
+export import luban.xfs.history;
+export import luban.xfs.record;
+export import luban.xfs.rules;
+
+export namespace luban::xfs {
+
+struct WrittenBack {
+    Version                  before;     // what the directory held: it can be written back in turn
+    std::vector<std::string> written;    // the paths made or changed
+    std::vector<std::string> removed;
+    std::vector<Note>        notes;
+};
+
+// Which time a written file is given. What was built from other contents must be older than it: the version's
+// own is right where nothing in the directory is newer than what comes, or all that was built comes with it.
+enum class Time : std::uint8_t { of_the_version, of_the_writing };
+
+struct WriteBack {
+    Version     target;
+    Version     expected;
+    Rules       rules;
+    std::string before_name;    // the branch that keeps what directories held
+    Cache       known {};       // what is known of the directory's files: a saving
+    Time        time { Time::of_the_version };
+};
+
+// Writes into `to` what differs between `expected` and `target`; what is the same in both stays as it is
+// there, whoever changed it. Fails, and changes nothing, when a path that differs is neither as `expected`
+// has it nor as `target` does; the error names the version what is there was recorded as. A writing that
+// ended half way is finished by asking again. What such a one left in `to` goes with the next that succeeds,
+// where the history holds the contents of all of it; otherwise it stays, whole, and is noted.
+Result<WrittenBack> write_back(History& history, kal_dir to, const WriteBack& what);
+
+}  // namespace luban::xfs
+
+module :private;
+
+namespace luban::xfs {
+
+namespace {
+
+// What a writing keeps in the directory while it goes: new files before they are put in place, and old
+// ones it moved out of the way.
+constexpr std::string_view kStaging = ".xfs-writing-";
+
+// The same thing at a path, whenever it was modified.
+bool holds(const Listing& a, const Listing& b, const std::string& path) {
+    const auto x = a.find(path);
+    const auto y = b.find(path);
+    if (x == a.end() || y == b.end()) return x == a.end() && y == b.end();
+    return x->second.kind == y->second.kind && x->second.content == y->second.content
+        && x->second.executable == y->second.executable;
+}
+
+struct Plan {
+    std::vector<std::string> remove;     // files and links, to be moved out of the way
+    std::vector<std::string> emptied;    // directories that go
+    std::vector<std::string> make;       // directories that come
+    std::vector<std::string> place;      // files and links that come
+    std::vector<std::string> time;       // files whose time alone differs
+};
+
+Plan plan(const Listing& now, const Listing& expected, const Listing& target) {
+    Plan out;
+    for (const auto& [path, entry] : now) {
+        const auto next = target.find(path);
+        const bool stays = next != target.end() && next->second.kind == entry.kind;
+        if (entry.kind == Kind::directory) {
+            if (!stays) out.emptied.push_back(path);
+        } else if (!stays || !holds(now, target, path)) {
+            out.remove.push_back(path);
+        } else if (next->second.modified_ns != entry.modified_ns) {
+            // Only where the writing is what changes it.
+            const auto was = expected.find(path);
+            if (entry.kind == Kind::file && was != expected.end() && was->second.modified_ns != next->second.modified_ns)
+                out.time.push_back(path);
+        }
+    }
+    for (const auto& [path, entry] : target) {
+        const auto there = now.find(path);
+        const bool stays = there != now.end() && there->second.kind == entry.kind;
+        if (entry.kind == Kind::directory) {
+            if (!stays) out.make.push_back(path);
+        } else if (!stays || !holds(now, target, path)) {
+            out.place.push_back(path);
+        }
+    }
+    std::ranges::reverse(out.emptied);    // the innermost first
+    return out;
+}
+
+// A directory can only go when all it holds goes: a name no version holds keeps it.
+Result<void> nothing_else(kal_dir to, const Plan& p) {
+    const std::set<std::string_view> going = [&] {
+        std::set<std::string_view> all(p.remove.begin(), p.remove.end());
+        all.insert(p.emptied.begin(), p.emptied.end());
+        return all;
+    }();
+    for (const auto& directory : p.emptied) {
+        const auto names = list(to, directory);
+        if (!names) return std::unexpected(names.error());
+        for (const auto& [name, _] : *names)
+            if (!going.contains(directory + "/" + name))
+                return fail(Cause::not_allowed, std::format("{}/{} is in no version: {} cannot go; nothing was "
+                                                            "written", directory, name, directory));
+    }
+    return {};
+}
+
+// A file or a link that comes, made in the directory a writing keeps its own in.
+Result<void> stage(History& history, kal_dir staging, const std::string& at, const Entry& entry, Time time) {
+    if (entry.kind == Kind::link) {
+        const auto target = history.content_bytes(entry.content);
+        if (!target) return std::unexpected(target.error());
+        return make_link(staging, at, *target);
+    }
+    auto source = history.content(entry.content);
+    if (!source) return std::unexpected(source.error());
+    auto file = File::open(staging, at, kal::fs::open::write | kal::fs::open::create | kal::fs::open::exclusive);
+    if (!file) return std::unexpected(file.error());
+    std::vector<std::byte> piece(1 << 17);
+    while (true) {
+        const auto n = (*source)->read(piece);
+        if (!n) return std::unexpected(n.error());
+        if (*n == 0) break;
+        if (auto written = file->write(std::span{piece}.first(*n)); !written) return written;
+    }
+    if (time == Time::of_the_version && volume_has(staging, kal::fs::modified_time)) {
+        if (auto timed = file->set_modified(entry.modified_ns); !timed) return timed;
+    }
+    if (entry.executable && volume_has(staging, kal::fs::executable)) {
+        if (auto marked = set_executable(staging, at, true); !marked) return marked;
+    }
+    return file->flush();
+}
+
+// Moves a name out of the way and checks that it is still what was recorded: what somebody changed
+// meanwhile goes back.
+Result<void> set_aside(kal_dir to, const std::string& path, kal_dir staging, const std::string& aside, const Cache& read,
+                       const Listing& now) {
+    // A rename is a change too: the volume's time of the last one is asked for before.
+    const auto before = look(to, path);
+    if (!before) return std::unexpected(before.error());
+    if (auto moved = rename_name(to, path, staging, aside); !moved) return moved;
+    const auto info = look(staging, aside);
+    if (!info) return std::unexpected(info.error());
+    const auto& entry = now.at(path);
+    bool same = false;
+    const auto seen = read.find(path);
+    // Said to be changed also when only another name of the file went: then its bytes decide.
+    const bool untouched = seen != read.end()
+        && (before->changed_ns == 0 || seen->second.changed_ns == 0 || before->changed_ns == seen->second.changed_ns);
+    if (entry.kind == Kind::link) {
+        const auto target = read_link(staging, aside);
+        same = target && ContentId::of(*target) == entry.content;
+    } else if (info->records_run && info->executable != entry.executable) {
+        same = false;
+    } else if (untouched) {
+        same = info->size == seen->second.size && info->modified_ns == seen->second.modified_ns
+            && (!info->identified || info->identity == seen->second.identity);
+    } else {
+        // Too new to have been remembered by its times, or changed since: read it.
+        auto file = File::open(staging, aside, kal::fs::open::read);
+        if (!file) return std::unexpected(file.error());
+        ContentHash hash;
+        std::vector<std::byte> piece(1 << 16);
+        for (std::size_t n = 1; n != 0;) {
+            const auto got = file->read(piece);
+            if (!got) return std::unexpected(got.error());
+            n = *got;
+            hash.update(std::span{piece}.first(n));
+        }
+        same = hash.finish() == entry.content;
+    }
+    if (same) return {};
+    if (auto back = rename_name(staging, aside, to, path); !back) return back;
+    return fail(Cause::moved, path + " changed while the directory was being written: record it again and merge");
+}
+
+// The names moved out of the way so far, and which each has in the writing's own directory.
+using Aside = std::vector<std::pair<std::string, std::string>>;
+
+Result<void> apply(History& history, kal_dir to, kal_dir staging, const Plan& p, const Listing& now,
+                   const Listing& target, const Cache& read, Time time, Aside& aside, WrittenBack& out) {
+    // All new contents first: a volume that is full says so before anything has changed.
+    for (std::size_t i = 0; i < p.place.size(); ++i)
+        if (auto staged = stage(history, staging, std::format("new-{}", i), target.at(p.place[i]), time); !staged)
+            return staged;
+    std::set<std::string_view> replaced(p.remove.begin(), p.remove.end());
+    const auto move_aside = [&](const std::string& path) {
+        const auto where = std::format("old-{}", aside.size());
+        auto moved = set_aside(to, path, staging, where, read, now);
+        if (moved) aside.emplace_back(path, where);
+        return moved;
+    };
+    // What goes and gets no successor first; a file that is replaced, only when its successor is put
+    // there, so that its name is away for no longer than that.
+    const std::set<std::string_view> placing(p.place.begin(), p.place.end());
+    for (const auto& path : p.remove) {
+        if (placing.contains(path)) continue;
+        if (auto moved = move_aside(path); !moved) return moved;
+        if (!target.contains(path)) out.removed.push_back(path);
+    }
+    for (const auto& path : p.emptied) {
+        if (auto removed = remove_name(to, path); !removed) return removed;
+        if (!target.contains(path)) out.removed.push_back(path);
+    }
+    for (const auto& path : p.make) {
+        if (auto made = make_directory(to, path); !made) return made;
+        out.written.push_back(path);
+    }
+    for (std::size_t i = 0; i < p.place.size(); ++i) {
+        if (replaced.contains(p.place[i]))
+            if (auto moved = move_aside(p.place[i]); !moved) return moved;
+        const auto there = look(to, p.place[i]);
+        if (!there) return std::unexpected(there.error());
+        if (there->node != Node::absent)
+            return fail(Cause::moved, p.place[i] + " appeared while the directory was being written");
+        if (auto put = rename_name(staging, std::format("new-{}", i), to, p.place[i]); !put) return put;
+        out.written.push_back(p.place[i]);
+    }
+    for (const auto& path : p.time) {
+        if (time == Time::of_the_writing || !volume_has(to, kal::fs::modified_time)) break;
+        auto file = File::open(to, path, kal::fs::open::write);
+        if (!file) return std::unexpected(file.error());
+        if (auto timed = file->set_modified(target.at(path).modified_ns); !timed) return timed;
+        out.written.push_back(path);
+    }
+    return {};
+}
+
+// Whether the history holds the contents of everything at `at`: nothing is lost where that goes.
+Result<bool> all_held(History& history, kal_dir to, const std::string& at) {
+    std::vector<std::string> todo {at};
+    while (!todo.empty()) {
+        const auto directory = std::move(todo.back());
+        todo.pop_back();
+        const auto names = list(to, directory);
+        if (!names) return std::unexpected(names.error());
+        for (const auto& [name, info] : *names) {
+            const auto path = directory + "/" + name;
+            ContentId id;
+            if (info.node == Node::directory) {
+                todo.push_back(path);
+                continue;
+            } else if (info.node == Node::link) {
+                const auto target = read_link(to, path);
+                if (!target) return std::unexpected(target.error());
+                id = ContentId::of(*target);
+            } else if (info.node == Node::file) {
+                auto file = File::open(to, path, kal::fs::open::read);
+                if (!file) return std::unexpected(file.error());
+                ContentHash hash;
+                std::vector<std::byte> piece(1 << 16);
+                for (std::size_t n = 1; n != 0;) {
+                    const auto got = file->read(piece);
+                    if (!got) return std::unexpected(got.error());
+                    n = *got;
+                    hash.update(std::span{piece}.first(n));
+                }
+                id = hash.finish();
+            } else {
+                return false;
+            }
+            const auto held = history.storage().size(Shelf::contents, id);
+            if (!held) return std::unexpected(held.error());
+            if (!*held) return false;
+        }
+    }
+    return true;
+}
+
+// What a writing that did not finish left at `at`, removed where that loses nothing. False: it stays.
+bool cleared(History& history, kal_dir to, const std::string& at) {
+    const auto there = look(to, at);
+    if (!there || there->node != Node::directory) return false;
+    const auto held = all_held(history, to, at);
+    return held && *held && remove_all(to, at).has_value();
+}
+
+// After a writing that failed: what was moved aside and has no successor goes back. False when something
+// could not, and is still where it was put.
+bool put_back(kal_dir to, kal_dir staging, const Aside& aside) {
+    bool whole = true;
+    for (const auto& [path, where] : std::views::reverse(aside)) {
+        const auto there = look(to, path);
+        if (there && there->node != Node::absent) continue;    // its successor is there
+        const auto slash = path.rfind('/');
+        if (slash != path.npos && !make_directories(to, path.substr(0, slash))) whole = false;
+        else if (!rename_name(staging, where, to, path)) whole = false;
+    }
+    return whole;
+}
+
+}  // namespace
+
+Result<WrittenBack> write_back(History& history, kal_dir to, const WriteBack& what) {
+    const Patterns skip {what.rules.skip}, carry {what.rules.carry}, recorded {what.rules.only, false, true};
+    const auto ours = [&](std::string_view path, bool directory) {
+        if (skip.match(path) || carry.match(path)) return false;
+        return recorded.empty() || recorded.match(path) || (directory && recorded.may_match_beneath(path));
+    };
+    const Classify choose = [&](std::string_view path, Node node) {
+        if (path.starts_with(kStaging)) return Take::present;
+        return ours(path, node == Node::directory) ? Take::record : Take::ignore;
+    };
+    auto now = snapshot(history, to, choose, what.known);
+    if (!now) return std::unexpected(now.error());
+    auto expected = history.listing(what.expected.tree);
+    auto target = history.listing(what.target.tree);
+    if (!expected) return std::unexpected(expected.error());
+    if (!target) return std::unexpected(target.error());
+    for (auto* side : {&*expected, &*target})
+        std::erase_if(*side, [&](const auto& e) { return !ours(e.first, e.second.kind == Kind::directory); });
+
+    // What is there now is a version before anything is touched.
+    const auto tree = history.put_listing(now->listing);
+    if (!tree) return std::unexpected(tree.error());
+    const auto last = history.head(what.before_name);
+    if (!last) return std::unexpected(last.error());
+    WrittenBack out;
+    out.notes = std::move(now->notes);
+    auto before = history.put_version(*tree, *last ? std::vector{**last} : std::vector<ContentId>{}, "before writing");
+    if (!before) return std::unexpected(before.error());
+    if (auto kept = history.move(what.before_name, *last, before->id); !kept) return std::unexpected(kept.error());
+    out.before = std::move(*before);
+
+    const auto moved = [&](const std::string& path) {
+        return fail(Cause::moved, std::format("{} is not as expected: the directory changed; nothing was written. "
+                                              "What it holds is recorded as {}: merge with that",
+                                              path, out.before.id.text()));
+    };
+    std::set<std::string> paths;
+    for (const auto* side : {&now->listing, &*expected, &*target})
+        for (const auto& [path, _] : *side) paths.insert(path);
+    for (const auto& path : paths) {
+        if (holds(now->listing, *expected, path) || holds(now->listing, *target, path)) continue;
+        if (!holds(*expected, *target, path)) return moved(path);
+        if (const auto at = now->listing.find(path); at != now->listing.end()) target->insert_or_assign(path, at->second);
+        else target->erase(path);
+    }
+    // What somebody took away meanwhile may have been above what is to be written, and what they made beneath
+    // what is to go.
+    for (const auto& [path, _] : *target)
+        if (const auto slash = path.rfind('/'); slash != path.npos) {
+            const auto above = target->find(path.substr(0, slash));
+            if (above == target->end() || above->second.kind != Kind::directory) return moved(path.substr(0, slash));
+        }
+    const auto p = plan(now->listing, *expected, *target);
+    for (const auto& path : p.place) {
+        const auto there = look(to, path);
+        if (!there) return std::unexpected(there.error());
+        if (there->node != Node::absent && !now->listing.contains(path))
+            return fail(Cause::not_allowed, path + " is there and no version holds it; nothing was written");
+    }
+    if (auto clear = nothing_else(to, p); !clear) return std::unexpected(clear.error());
+    const auto staging = std::string{kStaging} + random_name();
+    if (auto made = make_directory(to, staging); !made) return std::unexpected(made.error());
+    auto own = open_directory(to, staging);
+    if (!own) return std::unexpected(own.error());
+    Aside aside;
+    auto done = apply(history, to, own->get(), p, now->listing, *target, now->cache, what.time, aside, out);
+    const bool back = done || put_back(to, own->get(), aside);
+    *own = Directory{};    // a directory that is open is not removed everywhere
+    if (!done) {
+        auto error = done.error();
+        if (back) static_cast<void>(remove_all(to, staging));
+        else error.what += "; some of what was there is still in " + staging;
+        error.what += "; the directory as it was is the version " + out.before.id.text();
+        return std::unexpected(std::move(error));
+    }
+    if (auto removed = remove_all(to, staging); !removed) return std::unexpected(removed.error());
+    for (const auto& left : now->present)
+        if (!cleared(history, to, left))
+            out.notes.push_back({left, "left by a writing that did not finish: look before removing it"});
+    return out;
+}
+
+}  // namespace luban::xfs

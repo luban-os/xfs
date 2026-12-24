@@ -1,0 +1,114 @@
+# xfs' requirements ([ledger.requirements] of mtest.toml): a case meets one by stating its clause and
+# passing.
+
+# equal bytes have equal names, and the name says which algorithm gave it
+XFS-CONTENT-NAMES
+
+# a directory is written one way only: what is read back is what was written, and bytes written any
+# other way are refused
+XFS-TREE-ONE-WAY
+
+# a version keeps when a file was last modified and whether it may be executed: a build tool decides by
+# the time what to compile again
+XFS-TREE-TIMES
+
+# what differs between two directories is listed completely and in order, by a walk that does not read
+# the directories that hold the same
+XFS-COMPARE
+
+# a branch of a recorded directory looks as the directory did, times included, however it was made
+XFS-DERIVE
+
+# where the environment keeps changes apart, a branch is made without a copy: what is written through it
+# changes neither the version nor another branch, and it is opened again as it was left
+XFS-DERIVE-APART
+
+# what is not shown to a branch is not listed as removed, and what is made under such a name, or changed
+# where only reading is meant, is said
+XFS-DERIVE-HIDDEN
+
+# a working directory's state is on the disk: it is found again after an end at any point
+XFS-WORK-SURVIVES
+
+# what changed in a working directory is listed completely at any time, and a commit records exactly it
+XFS-CHANGES
+
+# a file rewritten to its former length and given its former time of modification is told by the volume's
+# own time of a change, where the volume says one
+XFS-CHANGE-TIME
+
+# rules say what is not recorded, what is carried into a branch without entering the history, and what
+# alone is recorded; nothing carried reaches the store; a list may take out names of what it takes in
+XFS-RECORD-RULES
+
+# a name is any bytes a volume takes, and a directory any depth
+XFS-NAMES
+
+# a history is kept in memory or in a directory, and the two behave the same
+XFS-STORE-TWO
+
+# contents, then trees, then the version, the branch last: an end at any step leaves every name on a
+# version that is there whole
+XFS-STORE-ORDER
+
+# a store of a later format is refused, saying what to upgrade, and a directory that is not one is left
+# as it is
+XFS-STORE-FORMAT
+
+# a store takes one writer at a time
+XFS-STORE-ONE-WRITER
+
+# a record holds the directory as it was at one moment, also while it is being changed, or says that it
+# is being changed
+XFS-RECORD
+
+# what a version does not hold as the directory does is reported
+XFS-RECORD-REPORTS
+
+# two versions from a common one are made one, by file and by line within text files; a conflict is a
+# result and every side of it can still be had
+XFS-MERGE
+
+# names the caller has settled are in the merged version as stated, and are no conflict
+XFS-MERGE-SETTLED
+
+# how two texts differ is written as `diff -u` writes it: applied to the one it gives the other
+XFS-DIFFERENCE
+
+# a version is written into a directory only when what it changes there still is what is expected; the rest
+# stays as it is, nothing that no version holds is removed, and what was there can be had again
+XFS-WRITE-BACK
+
+# collecting removes only what no branch, kept version or working directory needs, removes nothing when
+# the history cannot be read, and what is used is accounted for
+XFS-COLLECT
+
+# a version can be laid out as a directory that is only read
+XFS-FROZEN
+
+# whoever else writes in a directory and puts a link where a directory or a file was, at any time: nothing outside is
+# read, written or removed
+XFS-NO-WAY-OUT
+
+# a branch may be given other contents for files the caller names: what it was given and did not touch is no
+# change, what it changed is turned back by the caller, and no other file is read for it
+XFS-GIVEN
+
+# a directory answered to as the FUSE protocol asks: what is read and written through requests is what
+# the directory holds, from several threads at once
+XFS-SERVE
+
+# nothing outside the directory served is reached, whatever is sent
+XFS-SERVE-BOUNDS
+
+# a hundred thousand files are opened one after another with a bounded number held open
+XFS-SERVE-MANY
+
+# of a directory that never changes every answer may be kept for good, also that a name is absent, and it
+# is read without handles where the client offers that;
+# otherwise a change beneath is seen at the next lookup
+XFS-SERVE-UNCHANGING
+
+# small objects are kept many to a file, waited for once; a file not wholly written holds nothing, and one
+# little of which is wanted is written anew, never while it is read
+XFS-STORE-PACKS

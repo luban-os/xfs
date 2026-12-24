@@ -1,0 +1,109 @@
+# Architecture
+
+xfs answers which versions of a directory there are, how they differ and how they merge, for a program that lets
+others work on a directory which stays as it is until their changes are taken. The one idea: a version is data, a
+branch is a directory made from one, and what changed is found by comparing the two, never by intercepting writes.
+
+## The problem
+
+- A directory in use must give a version of one moment, without the writer's help, or say that there is none.
+- Changes are found without having seen a write, and without reading every file every time.
+- A branch of a large tree must not cost a copy of it, and must still be a directory to every program.
+- Others may put a link where a directory was, and the process may end at any step.
+
+## The model
+
+| Term | Definition |
+|---|---|
+| store | a directory that holds every object once, under the SHA-256 of its bytes, and the names of versions |
+| scope | the history of one directory in a store, with `Rules`: what is skipped, carried, or alone recorded |
+| version | a tree, at most two parents, a time and a label (`Version`) |
+| tree | one directory as data: names, kinds, sizes, times, the right to execute and the ids of what is in them |
+| branch | a name that holds a version, and moves only from the value its writer states |
+| working directory | the writable directory of a branch: a copy, or kept apart from a version laid out to be read |
+
+## Parts
+
+Each line uses only lines below it. `xfs-names` and `xfs-serve` are packages of their own (`modules/`).
+
+```
+store
+work, merge, disk
+writeback, pack
+record
+history, compare
+storage, tree, rules
+content, files            xfs-serve
+error                     xfs-names
+openkal
+```
+
+| Part (`luban.xfs.*`, in `src/`) | What it answers | Uses |
+|---|---|---|
+| `store` | what a caller opens and asks: `Store`, `Scope`, `collect` | work, merge, writeback, disk |
+| `work` | a branch being worked on: derive, commit, discard; `freeze` | writeback, record, compare, rules |
+| `merge`, `writeback` | two versions made one; a version written into a directory | record, history, rules |
+| `record` | what a directory holds now (`snapshot`) | history |
+| `history`, `compare`, `rules` | versions and names that move; what differs; which paths count | storage, tree |
+| `storage`, `disk`, `pack` | where objects are kept: the interface and memory; a directory; packs | files, content |
+| `files`, `tree`, `content`, `error` | names beneath a directory; the data; failures | xfs-names, openkal |
+| `luban.xfs-names` | opening by name from directory to directory, never through a link | openkal |
+| `luban.xfs-serve` | a directory presented over FUSE, as bytes: to a VM's device, say | xfs-names, openkal |
+
+## How it goes
+
+1. `Scope::record` takes the directory as a version, the next after the last record of the scope.
+2. `Scope::derive` makes a branch at a version and its directory; the worker writes in `directory()`.
+3. `WorkingDirectory::commit` records what changed and moves the branch; `changes()` only lists it.
+4. `Scope::merge` (`merge_trees`) joins two versions over their base, by file, and by line (`merge_lines`) in text
+   files of at most 8 MiB. Conflicts are listed with all three sides, and the merged tree has ours.
+5. `Scope::write_back` records what the target holds, then refuses, changing nothing, if a path that has to change
+   is not as expected. New files are staged inside the directory and renamed into place.
+6. `Store::collect` removes what no name and no working directory needs.
+
+How a change is noticed: `snapshot` (`record.cppm`) lists every directory and reads only the files whose size, times,
+identity or right to execute differ from what was noted when they were last read (`Cache`). A file modified within
+the last moments is read again (`recent`, `still`). `record` and `commit` look again until two looks agree, at most 8
+times, then fail with `Cause::changing`. `changes()`, and `record` of a directory as it last was, look once.
+
+How a branch is made (`WorkingDirectory::derive`): a version of at most `kCopiedFiles` files and `kCopiedBytes`
+bytes is copied into `files/`. A larger one is laid out once under `frozen/` (`lay_frozen`), and `kal_fs_dir_apart`
+gives a directory over it whose changes stay in `kept/`; where that is not offered, it is copied. A caller may ask
+for either `Way`.
+
+## Decisions
+
+| Decision | Because | Instead of |
+|---|---|---|
+| Compare a directory with its version | it holds however the directory was made and whatever wrote it | hooks |
+| Copy a small version even where apart is offered | in a copy no rename fails, `git mv` neither | always apart |
+| Contents, trees, version, then the name | an end at any step leaves every name at a whole version | repair |
+| A conflict is a value beside a whole tree | every side can still be had | markers in files |
+| The caller gives other contents for files (`Filter`) | the originals are nowhere the branch reaches | hiding reads |
+| Ask what the volume does, never which system | one image runs on every system | `#ifdef` |
+
+The store's format and the order of writing are in [store.md](store.md), costs in [measurements.md](measurements.md).
+
+## What holds it
+
+The CI gate (`mtest gate`) fails when a requirement of `tests/ledgers/requirements.txt` has no passing case.
+
+| Guarantee | Requirement, or check, and where |
+|---|---|
+| A record is of one moment, or says the directory is changing | `XFS-RECORD`, `tests/e2e/recording.cpp` |
+| A commit records exactly what changed | `XFS-CHANGES`, `tests/e2e/deriving.cpp` |
+| An end at any step leaves every name at a whole version | `XFS-STORE-ORDER`, `tests/e2e/storing.cpp` |
+| Only what is as expected is written over, and it can be had again | `XFS-WRITE-BACK`, `tests/e2e/joining.cpp` |
+| A link put in the way leads nowhere outside | `XFS-NO-WAY-OUT`, `tests/e2e/leading.cpp` |
+| Collecting removes nothing that is needed | `XFS-COLLECT`, `tests/e2e/joining.cpp` |
+| Layers, dependencies, no platform code | `tools/lint.py` |
+
+## Limits
+
+- Not held: owners, permissions but the right to execute, extended attributes, sockets, pipes, hard-link relations.
+- Where a volume tells no time of its own of a change, a rewrite that keeps size and modification time is not seen.
+- `write_back` is not atomic over files (ask again to finish one). A store takes one writer and needs file locks.
+- What is not flushed, and the two things done by name alone, where a link can slip in: [store.md](store.md).
+- Kept apart: an overlay on Linux (some volumes), a clone on macOS (APFS); Windows copies every branch.
+- On Windows the volume records no right to execute: a file keeps the one xfs last knew.
+- A branch leaves out, and reports (`unplaced`), names a volume cannot hold, such as two differing only in capitals.
