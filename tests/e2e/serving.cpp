@@ -223,6 +223,9 @@ UTest Xfs__ADirectoryIsReadAndWrittenThroughRequests{"Xfs.ADirectoryIsReadAndWri
     write(shared.get(), "docs/large", large);
     write(shared.get(), "docs/note", "hello");
     serve::Server server {shared.get()};
+    // Where the volume has a right to execute, a file without it; else no file is without it: a kernel would start none.
+    const bool has   = volume_has(shared.get(), kal::fs::executable);
+    const auto plain = has ? 0100644u : 0100755u;
     for (const std::size_t piece : {std::size_t{1} << 20, std::size_t{7}}) {
         Guest guest {server, 1, piece};
         const auto hello = guest.init();
@@ -230,13 +233,13 @@ UTest Xfs__ADirectoryIsReadAndWrittenThroughRequests{"Xfs.ADirectoryIsReadAndWri
         const auto docs = guest.lookup(kRoot, "docs");
         expect(eq(docs.error, 0) && eq(docs.mode & 0170000u, 040000u));
         const auto note = guest.lookup(docs.node, "note");
-        expect(eq(note.size, std::uint64_t{5}) && eq(note.mode, 0100644u) && eq(note.valid, std::uint64_t{0}));
+        expect(eq(note.size, std::uint64_t{5}) && eq(note.mode, plain) && eq(note.valid, std::uint64_t{0}));
         expect(guest.content(note.node) == std::string{"hello"});
         const auto big = guest.lookup(docs.node, "large");
         expect(guest.content(big.node) == large) << "read in pieces of " << piece;
         expect(names_of(guest.list(docs.node, 64)) == std::set<std::string>{".", "..", "large", "note"});
         expect(eq(guest.lookup(docs.node, "absent").error, kNoEntry));
-        expect(eq(get32(guest.getattr(note.node).body, 76), 0100644u));
+        expect(eq(get32(guest.getattr(note.node).body, 76), plain));
         expect(eq(guest.ask(kStatfs, kRoot).body.size(), std::size_t{80}));
         expect(eq(guest.ask(999, kRoot).error, kNoSystem));
     }
@@ -263,13 +266,9 @@ UTest Xfs__ADirectoryIsReadAndWrittenThroughRequests{"Xfs.ADirectoryIsReadAndWri
         expect(eq(guest.setattr(file.node, 32, 0, 1'000'000'000).error, 0));
         expect(eq(node(shared.get(), "out/new").modified / 1'000'000'000, std::int64_t{1'000'000'000}));
     }
-    if (volume_has(shared.get(), kal::fs::executable)) {
-        expect(eq(get32(guest.setattr(file.node, 1, 0, 0, 0100755).body, 76), 0100755u));
-        expect(node(shared.get(), "out/new").executable);
-    } else {
-        // Where the volume has no such right no file is without it: a kernel would start none.
-        expect(eq(get32(guest.setattr(file.node, 1, 0, 0, 0100644).body, 76), 0100755u));
-    }
+    expect(eq(get32(guest.setattr(file.node, 1, 0, 0, 0100755).body, 76), 0100755u));
+    expect(eq(node(shared.get(), "out/new").executable, has));
+    expect(eq(get32(guest.setattr(file.node, 1, 0, 0, 0100644).body, 76), plain));
     expect(eq(guest.setattr(file.node, 2).error, 0)) << "the owner it already has";
 
     // Names moved and removed.
