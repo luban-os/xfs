@@ -80,6 +80,14 @@ struct Look {
     bool              moved { false };    // something went while it was being looked at
 };
 
+// Whether what could not be read is gone, or something else by now. A directory that was removed while it is open refuses,
+// on some systems, whatever is asked of it: then it has no name any more.
+bool is_gone(kal_dir top, std::string_view path, const Error& why) {
+    if (why.cause != Cause::not_allowed) return why.cause == Cause::not_found || why.cause == Cause::exists;
+    const auto now = look(top, path);
+    return now && now->node == Node::absent;
+}
+
 // A name of a directory that is open.
 Result<void> look_at(Look& look_, const Directory& in, const std::string& name, std::string path, const Info& info,
                      const Classify& classify, std::vector<std::string>& below) {
@@ -92,11 +100,7 @@ Result<void> look_at(Look& look_, const Directory& in, const std::string& name, 
     }
     if (take == Take::record && info.node == Node::link) {
         auto target = read_link(in.get(), name);
-        if (!target) {
-            if (target.error().cause != Cause::not_found) return std::unexpected(target.error());
-            look_.moved = true;
-            return {};
-        }
+        if (!target) return std::unexpected(target.error());
         seen.target = std::move(*target);
     }
     if (take == Take::record && info.node == Node::directory) below.push_back(path);
@@ -112,18 +116,17 @@ Result<Look> scan(kal_dir directory, const Classify& classify) {
         todo.pop_back();
         const auto in    = open_directory(directory, at);
         const auto names = in ? list(*in, at) : Result<Names>{std::unexpected(in.error())};
+        // Gone since it was listed above, or something else by now: another pass will see.
+        if (!names && (at.empty() || !is_gone(directory, at, names.error()))) return std::unexpected(names.error());
         if (!names) {
-            // Gone since it was listed above, or something else by now: another pass will see.
-            if (!at.empty() && (names.error().cause == Cause::not_found || names.error().cause == Cause::exists)) {
-                out.moved = true;
-                continue;
-            }
-            return std::unexpected(names.error());
+            out.moved = true;
+            continue;
         }
         for (const auto& [name, info] : *names) {
-            auto path = at.empty() ? name : at + "/" + name;
-            if (auto seen = look_at(out, *in, name, std::move(path), info, classify, todo); !seen)
-                return std::unexpected(seen.error());
+            const auto path = at.empty() ? name : at + "/" + name;
+            const auto seen = look_at(out, *in, name, path, info, classify, todo);
+            if (!seen && !is_gone(directory, path, seen.error())) return std::unexpected(seen.error());
+            if (!seen) out.moved = true;
         }
     }
     return out;
@@ -160,6 +163,7 @@ bool unchanged(const Cached& was, const Info& is) {
 class In {
 public:
     In(kal_dir top, std::string_view directory) : top_(top), directory_(directory) {}
+    bool gone(std::string_view path, const Error& why) const { return is_gone(top_, path, why); }
     // A file of it, by its whole path.
     Result<File> file(std::string_view path) {
         if (!opened_) {
@@ -214,8 +218,7 @@ Result<Copied> copy(History& history, In& in, const std::string& path, const Inf
     stated.executable = right;
     const auto stored = take(history, in, path, stated, keep);
     if (!stored) {
-        if (stored.error().cause != Cause::not_found && stored.error().cause != Cause::exists)
-            return std::unexpected(stored.error());
+        if (!in.gone(path, stored.error())) return std::unexpected(stored.error());
         return Copied{{}, true};
     }
     Copied out {{stored->size, info.modified_ns, info.changed_ns, info.identity, info.modified_ns, right, stored->id}};
@@ -298,8 +301,7 @@ Result<bool> still(History& history, kal_dir directory, const Look& look_, const
         In in {directory, batches[n].directory};
         for (const auto& path : batches[n].files | std::views::transform([&](std::size_t i) -> const std::string& { return newly[i]; })) {
             const auto again = take(history, in, path, look_.found.at(path).info, false);
-            if (!again && again.error().cause != Cause::not_found && again.error().cause != Cause::exists)
-                return std::unexpected(again.error());
+            if (!again && !in.gone(path, again.error())) return std::unexpected(again.error());
             if (!again || again->id != listing.at(path).content) steady = false;
         }
         return {};
