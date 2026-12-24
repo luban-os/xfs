@@ -59,7 +59,8 @@ struct Committed {
 
 // Other contents in a branch for some files of its version. A branch begins with what `give` answers for a file
 // that `named` says yes to, and what it records or shows as changed of such a file is what `take_back` answers,
-// told what the branch was given for it and `from` what: both as they were, however `give` answers now.
+// told what the branch was given for it and `from` what: both as they were, however `give` answers now. Of a file that
+// was given contents more than once it is told of those the file holds as they were given, else of the last.
 // take_back(path, g, g, x) must be x for the g that was given for x: what was not touched since is no change. No other file is read for it, and carried files stay as they are.
 struct Filter {
     std::function<bool(std::string_view path)> named;
@@ -68,7 +69,8 @@ struct Filter {
     explicit operator bool() const { return named && give && take_back; }
 };
 
-// A file that was given other contents than its version has: those, and what it was given from.
+// A file that was given other contents than its version has: those, and what it was given from. The two are the same
+// where one that was given others before was then given what its version has.
 struct GivenFile {
     std::string path;
     ContentId   from, as;
@@ -112,7 +114,8 @@ public:
     Way way() const;
     // Names of the version this volume could not hold: they are not there, and count as unchanged.
     const std::vector<std::string>& unplaced() const;
-    // The files that were given other contents than their version has, by their paths.
+    // The files that were given other contents than their version has, by their paths, and of each all that it was ever
+    // given here, the last at the end: whoever works here has seen it, whatever has become of it since.
     std::vector<GivenFile> given() const;
 
     // At any time, without disturbing what runs in it. `since`: compared with that version, not with base().
@@ -166,12 +169,22 @@ namespace {
 constexpr std::string_view kState = "luban-xfs-work 1\n";
 constexpr std::string_view kLaid  = "frozen/";
 
-// Of each file that was given other contents, those, and what it was given from.
+// Of each file that was given other contents, those, and what it was given from: all it was given, in that order.
 struct Other {
     ContentId from, as;
     bool operator==(const Other&) const = default;
 };
-using Given = std::map<std::string, Other, std::less<>>;
+using Given = std::map<std::string, std::vector<Other>, std::less<>>;
+
+void add(std::vector<Other>& all, const Other& one) {
+    std::erase(all, one);
+    all.push_back(one);
+}
+// What a file that holds `held` stands on: what it was given and holds as it was, else the last it was given.
+const Other& stands_on(const std::vector<Other>& all, const ContentId& held) {
+    const auto same = std::ranges::find_last(all, held, &Other::as);
+    return same.empty() ? all.back() : same.front();
+}
 
 // The six lists a state holds, by the letter it writes before each of their items.
 struct Lists {
@@ -204,7 +217,8 @@ std::string encode_state(Stored_ state) {
     std::string out = std::format("{}ready {}\nbase {}\npending {}\n", kState, state.ready ? 1 : 0, state.base.text(),
                                   state.pending.empty() ? "-" : state.pending.text());
     if (!state.apart.laid.empty()) out += std::format("apart {} {}\n", state.apart.made, state.apart.laid);
-    for (const auto& [path, other] : state.given) out += std::format("g {} {} {} {}\n", other.from.text(), other.as.text(), path.size(), path);
+    for (const auto& [path, all] : state.given)
+        for (const auto& other : all) out += std::format("g {} {} {} {}\n", other.from.text(), other.as.text(), path.size(), path);
     for (const auto& [letter, list] : state.lists.all())
         for (const auto& item : *list) out += std::format("{} {} {}\n", letter, item.size(), item);
     return out;
@@ -244,7 +258,7 @@ std::optional<Stored_> decode_state(std::string_view bytes) {
         if (!from || !as || std::from_chars(bytes.data() + space + 1, bytes.data() + next, length).ec != std::errc{}
             || bytes.size() < next + length + 2)
             return std::nullopt;
-        out.given.emplace(bytes.substr(next + 1, length), Other{*from, *as});
+        out.given[std::string{bytes.substr(next + 1, length)}].push_back({*from, *as});
         bytes.remove_prefix(next + length + 2);
     }
     auto lists = out.lists.all();
@@ -548,7 +562,7 @@ Result<GivenTree> give(History& history, const ContentId& tree, const Filter& fi
         const auto from  = entry.content;
         const auto given = give_one(history, filter, path, entry);
         if (!given) return std::unexpected(given.error());
-        if (*given) out.from.emplace(path, Other{from, entry.content});
+        if (*given) out.from[path].push_back({from, entry.content});
     }
     if (out.from.empty()) return out;
     const auto made = history.put_listing(*listing);
@@ -737,9 +751,10 @@ Result<WorkingDirectory::State::Collected> WorkingDirectory::State::collect(bool
 // What was given is turned back: a file of which nothing else was made is as the version has it.
 Result<void> WorkingDirectory::State::take_back(Listing& after, const Listing& before, bool keep) {
     History& history = *place.history;
-    for (const auto& [path, other] : given) {
+    for (const auto& [path, all] : given) {
         const auto is = after.find(path);
         if (is == after.end() || is->second.kind != Kind::file) continue;
+        const auto& other = stands_on(all, is->second.content);
         const auto held = keep ? history.content_bytes(is->second.content) : read_text(files.get(), path);
         if (!held) {
             if (held.error().cause == Cause::not_found) continue;    // gone since it was looked at
@@ -789,8 +804,9 @@ Result<void> WorkingDirectory::State::in_its_terms(WriteBack& what) {
             const auto held = read_text(files.get(), path);
             if (!held) return std::unexpected(held.error());
             auto real = *held;
-            if (const auto other = given.find(path); other != given.end()) {
-                const auto was_given = history.content_bytes(other->second.as), began = history.content_bytes(other->second.from);
+            if (const auto all = given.find(path); all != given.end()) {
+                const auto& other = stands_on(all->second, ContentId::of(*held));
+                const auto was_given = history.content_bytes(other.as), began = history.content_bytes(other.from);
                 if (!was_given) return std::unexpected(was_given.error());
                 if (!began) return std::unexpected(began.error());
                 real = filter.take_back(path, *held, *was_given, *began);
@@ -799,7 +815,7 @@ Result<void> WorkingDirectory::State::in_its_terms(WriteBack& what) {
             const auto here = named_as(history, *held, true);
             if (!here) return std::unexpected(here.error());
             if (coming && comes->second.content == id) {
-                given.insert_or_assign(path, Other{id, *here});
+                add(given[path], {id, *here});
                 comes->second.content = *here;
                 comes->second.size    = held->size();
                 continue;
@@ -812,8 +828,7 @@ Result<void> WorkingDirectory::State::in_its_terms(WriteBack& what) {
         const auto from = comes->second.content;
         const auto other = give_one(history, filter, path, comes->second);
         if (!other) return std::unexpected(other.error());
-        if (*other) given.insert_or_assign(path, Other{from, comes->second.content});
-        else given.erase(path);
+        if (*other || given.contains(path)) add(given[path], {from, comes->second.content});
     }
     const auto expects = history.put_listing(*expected);
     if (!expects) return std::unexpected(expects.error());
@@ -1158,7 +1173,10 @@ const Version& WorkingDirectory::base() const { return state_->base; }
 Way WorkingDirectory::way() const { return state_->apart.laid.empty() ? Way::copy : Way::apart; }
 std::vector<GivenFile> WorkingDirectory::given() const {
     const std::scoped_lock held {state_->guard};
-    return state_->given | std::views::transform([](const auto& one) { return GivenFile{one.first, one.second.from, one.second.as}; }) | std::ranges::to<std::vector>();
+    std::vector<GivenFile> out;
+    for (const auto& [path, all] : state_->given)
+        for (const auto& other : all) out.emplace_back(path, other.from, other.as);
+    return out;
 }
 
 const std::vector<std::string>& WorkingDirectory::unplaced() const { return state_->lists.unplaced; }
@@ -1226,7 +1244,9 @@ Result<WrittenBack> WorkingDirectory::write_back(WriteBack what) {
         if (auto saved = state_->save(); !saved) return std::unexpected(saved.error());
     auto written = xfs::write_back(*state_->place.history, state_->files.get(), what);
     if (!written && state_->given != before) {
-        state_->given = before;
+        // Some of it may have come, and is known by what it is. The rest stands on what it did.
+        for (const auto& [path, all] : before)
+            for (const auto& other : all) add(state_->given[path], other);
         if (auto saved = state_->save(); !saved) return std::unexpected(saved.error());
     }
     return written;
@@ -1283,7 +1303,8 @@ Result<std::vector<ContentId>> working_given(const Place& place) {
         const auto state = read_state(place.area->get(), home(scope, branch));
         if (!state) return std::unexpected(state.error());
         if (!*state) continue;
-        for (const auto& [_, other] : (*state)->given) out.append_range(std::array{other.from, other.as});
+        for (const auto& all : (*state)->given | std::views::values)
+            for (const auto& other : all) out.append_range(std::array{other.from, other.as});
     }
     return out;
 }

@@ -622,13 +622,51 @@ E2E Xfs__AVersionWrittenIntoABranchIsGivenThere{"Xfs.AVersionWrittenIntoABranchI
         expect(eq(read(in, "new.env"), std::string{"N=<mark new>\n"}));
         expect(must(work.changes(next)).changes.empty());
 
+        // All that was given stays known, the last at the end; what the file holds as it was given is that again.
+        const auto pair = [](const char* path, std::string_view from, std::string_view as) {
+            return xfs::GivenFile{path, xfs::ContentId::of(from), xfs::ContentId::of(as)};
+        };
+        std::vector<xfs::GivenFile> all {pair(".env", "A=key-one\n", "A=<mark one>\n"), pair(".env", "A=key-two\n", "A=<mark two>\n"),
+                                         pair("new.env", "N=key-new\n", "N=<mark new>\n")};
+        expect(work.given() == all);
+        write(in, ".env", "A=<mark one>\n");
+        expect(must(work.changes(version)).changes.size() == 1u && said(must(work.changes(version)).changes) == Lines{"added new.env"});
+        write(in, ".env", "A=<mark two>\n");
+        work = xfs::WorkingDirectory{};
+        must(w.store.collect());
+        work = must(scope.working("agent"));
+        expect(work.given() == all) << "after it was closed, and with what nobody else holds collected";
+        for (const auto& one : work.given()) expect(scope.content(one.from).has_value() && scope.content(one.as).has_value());
+
         // What the branch changed itself is not written over.
-        write(in, ".env", "A=<mark two>\nMINE=1\n");
+        write(work.directory(), ".env", "A=<mark two>\nMINE=1\n");
         write(at, ".env", "A=key-three\n");
         const auto last = must(scope.record(at, "last")).version;
         const auto refused = scope.write_back(last, work, next);
         expect(!refused.has_value() && refused.error().cause == xfs::Cause::moved);
-        expect(eq(read(in, ".env"), std::string{"A=<mark two>\nMINE=1\n"}));
+        expect(eq(read(work.directory(), ".env"), std::string{"A=<mark two>\nMINE=1\n"}));
         expect(said(must(work.changes(next)).changes) == Lines{"changed .env"});
+        expect(work.given() == all) << "nothing came";
     }
+}};
+
+// A file that is given nothing any more is as its version has it, and what it was given before stays known.
+E2E Xfs__WhatWasGivenOnceIsKnown{"Xfs.WhatWasGivenOnceIsKnown", tag{"write-back"}, clause{"XFS-GIVEN"}, [] {
+    World w;
+    const Hides hides;
+    const auto at = w.project.get();
+    write(at, ".env", "A=key-one\nB=2\n");
+    auto scope = must(w.store.scope("project", {}, hides.filter()));
+    const auto version = must(scope.record(at, "first")).version;
+    auto work = must(scope.derive(version, "agent", {}));
+    write(at, ".env", "B=2\n");
+    const auto next = must(scope.record(at, "next")).version;
+    must(scope.write_back(next, work, version));
+    expect(eq(read(work.directory(), ".env"), std::string{"B=2\n"}) && must(work.changes(next)).changes.empty());
+    const auto given = work.given();
+    expect(fatal(eq(given.size(), 2uz)));
+    expect(given[0] == xfs::GivenFile{".env", xfs::ContentId::of("A=key-one\nB=2\n"), xfs::ContentId::of("A=<mark one>\nB=2\n")});
+    expect(given[1] == xfs::GivenFile{".env", xfs::ContentId::of("B=2\n"), xfs::ContentId::of("B=2\n")});
+    write(work.directory(), ".env", "B=3\n");
+    expect(eq(text_of(scope, must(work.commit("run")).version, ".env"), std::string{"B=3\n"}));
 }};

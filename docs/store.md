@@ -125,7 +125,8 @@ ready <0|1>                  0 while it is being made or removed
 base <version>               what it is compared with
 pending <version|->          what a commit was about to move the branch to
 apart <time> <laid>          only of a branch kept apart: when it was made, and `frozen/<...>` it reads
-g <from> <as> <length> <path>   a file that was given other contents: what it was given from, and those
+g <from> <as> <length> <path>   a file that was given other contents: what it was given from, and those;
+                                one for each time, the last at the end
 <list> <length> <item>       one line for each item
 ```
 
