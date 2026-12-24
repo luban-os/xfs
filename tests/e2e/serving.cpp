@@ -266,6 +266,9 @@ UTest Xfs__ADirectoryIsReadAndWrittenThroughRequests{"Xfs.ADirectoryIsReadAndWri
     if (volume_has(shared.get(), kal::fs::executable)) {
         expect(eq(get32(guest.setattr(file.node, 1, 0, 0, 0100755).body, 76), 0100755u));
         expect(node(shared.get(), "out/new").executable);
+    } else {
+        // Where the volume has no such right no file is without it: a kernel would start none.
+        expect(eq(get32(guest.setattr(file.node, 1, 0, 0, 0100644).body, 76), 0100755u));
     }
     expect(eq(guest.setattr(file.node, 2).error, 0)) << "the owner it already has";
 

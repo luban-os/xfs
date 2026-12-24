@@ -520,7 +520,8 @@ struct Server::State {
         const auto ns = (info.present & kal::fs::field::modified) ? info.modified_ns : 0;
         out.atime = out.mtime = out.ctime = ns / 1'000'000'000;
         out.atimensec = out.mtimensec = out.ctimensec = static_cast<std::uint32_t>(ns % 1'000'000'000);
-        const bool run = (info.present & kal::fs::field::executable) && info.executable;
+        // A volume that says nothing of a right to execute has none to refuse: its own system starts any file.
+        const bool run = !(info.present & kal::fs::field::executable) || info.executable;
         out.mode = info.kind == kal_node_directory ? 040755u
                  : info.kind == kal_node_link      ? 0120777u
                                                    : (run ? 0100755u : 0100644u);
