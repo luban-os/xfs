@@ -45,12 +45,31 @@ bool is_that(const kal_node_info& there, const kal_node_info& held) {
     return there.identity[0] == held.identity[0] && there.identity[1] == held.identity[1];
 }
 
+// Whether a file that is open is the one that has the name.
+int is_named(kal_dir in, std::string_view name, kal_file file, bool& out) {
+    kal_node_info there, held = fs::info_for_caller();
+    if (const int e = kal_fs_file_info(file, fs::field::identity, &held)) return e;
+    const int e = look(in, name, there);
+    out = e == kal_ok && is_that(there, held);
+    return e;
+}
+
+// What is on its way out may be refused for a moment, before it is gone.
+bool may_be_going(int condition, int tries) {
+    if (condition != kal_err_permission || tries >= 10) return false;
+    std::this_thread::yield();
+    return true;
+}
+
 }  // namespace
 
 int open_directory(kal_dir in, std::string_view name, kal_dir* out) {
     for (int tries = 0; tries < kTries; ++tries) {
         kal_dir opened {};
-        if (const int e = kal_fs_open_dir(in, name.data(), name.size(), &opened)) return e;
+        if (const int e = kal_fs_open_dir(in, name.data(), name.size(), &opened)) {
+            if (may_be_going(e, tries)) continue;
+            return e;
+        }
         kal_node_info held, there;
         int e = look(opened, ".", held);
         if (e == kal_ok) e = look(in, name, there);
@@ -81,30 +100,25 @@ int open_beneath(kal_dir top, std::string_view path, kal_dir* out) {
 
 int open_file(kal_dir in, std::string_view name, fs::open_flags flags, kal_file* out) {
     const auto has = [&](fs::open_flags one) { return (flags.bits & one.bits) != 0; };
-    const bool makes = has(fs::open::create), cuts = has(fs::open::truncate);
-    // A file that is new is one: a link of its name is something that is there.
-    if (makes && has(fs::open::exclusive)) return fs::open_file(in, name.data(), name.size(), flags, out);
+    const bool makes = has(fs::open::create), alone = makes && has(fs::open::exclusive), cuts = has(fs::open::truncate);
     auto plain = flags;
-    plain.bits &= ~(fs::open::create.bits | fs::open::truncate.bits);
+    plain.bits &= ~(fs::open::create.bits | fs::open::truncate.bits | fs::open::exclusive.bits);
     for (int tries = 0; tries < kTries; ++tries) {
         // Looked at before it is opened as well: opening a pipe waits, and opening a device may do something.
-        kal_node_info there, held;
+        kal_node_info there;
         if (const int e = look(in, name, there)) return e;
-        if (there.kind == kal_node_absent) {
-            if (!makes) return kal_err_not_found;
-            const int e = fs::open_file(in, name.data(), name.size(), plain | fs::open::create | fs::open::exclusive, out);
-            if (e == kal_err_exists) continue;    // somebody else made it
-            return e;
-        }
-        if (there.kind != kal_node_file) return there.kind == kal_node_directory ? kal_err_is_directory : kal_err_exists;
+        const bool absent = there.kind == kal_node_absent;
+        if (absent && !makes) return kal_err_not_found;
+        if (!absent && alone) return kal_err_exists;
+        if (!absent && there.kind != kal_node_file) return there.kind == kal_node_directory ? kal_err_is_directory : kal_err_exists;
         kal_file opened {};
-        int e = fs::open_file(in, name.data(), name.size(), plain, &opened);
-        if (e == kal_err_not_found) continue;    // gone since it was looked at
+        int e = fs::open_file(in, name.data(), name.size(), absent ? plain | fs::open::create | fs::open::exclusive : plain, &opened);
+        // Gone since it was looked at, or made by somebody else.
+        if (e == (absent ? kal_err_exists : kal_err_not_found) || may_be_going(e, tries)) continue;
         if (e != kal_ok) return e;
-        held = fs::info_for_caller();
-        e = kal_fs_file_info(opened, fs::field::identity, &held);
-        if (e == kal_ok) e = look(in, name, there);
-        const bool same = e == kal_ok && is_that(there, held);
+        // A file that is new is looked for as well: some systems make one where a link leads that leads to nothing.
+        bool same = false;
+        e = is_named(in, name, opened, same);
         if (same && cuts) e = kal_fs_truncate(opened, 0);
         if (same && e == kal_ok) {
             *out = opened;

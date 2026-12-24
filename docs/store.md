@@ -151,5 +151,6 @@ A directory that is recorded or written into, and a working directory, may be ch
 put a link where a directory or a file was. Each directory on the way to a name is opened from the one above it and is
 the one that has its name there; a file is opened the same way. What a link leads to is not read, written or removed.
 
-One exception is openkal's: the right to execute is set by a name alone. Whoever puts a link in the place of a new file
-between the look at it and that setting gives the right to a file the link leads to, and nothing else.
+Two things are done by a name alone, between a look at it and a look after: the right to execute is given so everywhere,
+and on Windows a new file is made so, also where a link leads to nothing. Whoever puts a link there in between has a file
+elsewhere that may be executed, or an empty one, and nothing written into it.

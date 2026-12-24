@@ -555,13 +555,13 @@ UTest Xfs__ADirectoryThatWasReadIsRenamedAndRemoved{"Xfs.ADirectoryThatWasReadIs
     expect(eq(guest.rename(kRoot, "a", kRoot, "z"), 0));
     expect(there(shared.get(), "z/b/c/file") && !there(shared.get(), "a"));
     expect(guest.content(file.node) == std::string{"text"} && eq(guest.list(c.node).size(), std::size_t{3}));
-    // The person who has the directory does the same beside it.
-    rename_at(shared.get(), "z", "y");
-    const auto y = guest.lookup(kRoot, "y"), again = guest.lookup(y.node, "b");
+    // The person who has the directory does the same beside it, where nothing that is open keeps its name.
+    const std::string_view was = kal_fs_rename(shared.get(), "z", 1, shared.get(), "y", 1) == kal_ok ? "y" : "z";
+    const auto y = guest.lookup(kRoot, was), again = guest.lookup(y.node, "b");
     expect(eq(guest.list(again.node).size(), std::size_t{4}));
     expect(eq(guest.remove(kUnlink, guest.lookup(again.node, "c").node, "file"), 0) && eq(guest.remove(kRmdir, again.node, "c"), 0));
     expect(eq(guest.remove(kUnlink, again.node, "other"), 0) && eq(guest.remove(kRmdir, y.node, "b"), 0));
-    expect(!there(shared.get(), "y/b"));
+    expect(!there(shared.get(), std::string{was} + "/b"));
 }};
 
 UTest Xfs__AHundredThousandFilesAreOpenedOneAfterAnother{"Xfs.AHundredThousandFilesAreOpenedOneAfterAnother", tag{"serve"}, clause{"XFS-SERVE-MANY"}, [] {

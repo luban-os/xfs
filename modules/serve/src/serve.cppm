@@ -983,8 +983,18 @@ struct Server::State {
         if (taken && (asked.flags & 1)) return fault(e_exist);
         if (header.node == asked.directory && *a == *b) return {};
         if (const int error = keep_open(asked.directory, *b)) return fault(error);
-        if (const int e = kal_fs_rename(from.in->dir, from.name.data(), from.name.size(), to.in->dir, to.name.data(), to.name.size()))
-            return fault(errno_of(e));
+        const auto move = [&] { return kal_fs_rename(from.in->dir, from.name.data(), from.name.size(), to.in->dir, to.name.data(), to.name.size()); };
+        int e = move();
+        if (e != kal_ok && info.kind == kal_node_directory) {
+            // Some systems keep the name of a directory while anything beneath it is open. What is kept for later is opened again
+            // where it lies then.
+            {
+                const std::lock_guard held {table};
+                open_files.clear(), open_directories.clear();
+            }
+            e = move();
+        }
+        if (e != kal_ok) return fault(errno_of(e));
         const std::lock_guard held {table};
         name_went(asked.directory, *b);
         const auto known = children.find({header.node, *a});
