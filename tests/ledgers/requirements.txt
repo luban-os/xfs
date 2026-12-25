@@ -53,6 +53,11 @@ XFS-LAYER-PROGRAM
 # an error; what a layer stands on is collected only after it
 XFS-LAYER-HELD
 
+# of the laid out versions no branch reads, a caller can have the last full one of each scope and the layer on it used last
+# kept, within an age, a size and the free room it states, the least lately used going first and nothing that is in use;
+# what becomes of each can be asked without removing anything
+XFS-KEEP
+
 # a name is any bytes a volume takes, and a directory any depth
 XFS-NAMES
 

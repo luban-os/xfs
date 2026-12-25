@@ -102,8 +102,12 @@ public:
     // All that is known of a scope that has no branch, for a directory that is gone; what it held goes with the next collect().
     // False, and nothing has changed, where it has one.
     Result<bool> forget(std::string_view scope);
-    // Removes what no branch, kept version or working directory needs.
-    Result<Collected> collect();
+    // Removes what no branch, kept version or working directory needs. Of the laid out versions that no branch reads,
+    // those `keeping` names stay, with what they were made from, for the next laying out.
+    Result<Collected> collect(const Keeping& keeping = {});
+    // The laid out versions there are, what they take and which of them collect(keeping) would leave. Nothing is
+    // removed.
+    Result<std::vector<LaidOut>> laid_out(const Keeping& keeping = {});
     Result<Usage> usage();
     // What recording, committing and laying out have done since this store was opened: what costs, counted.
     Work work() const;
@@ -694,12 +698,53 @@ Result<bool> Store::forget(std::string_view scope) {
     return true;
 }
 
-Result<Collected> Store::collect() {
+namespace {
+
+// The laid out versions of a store's, with what becomes of them.
+Result<std::vector<LaidOut>> stock(const Place& place, const Keeping& keeping) {
+    const auto laid = working_laid(place);
+    if (!laid) return std::unexpected(laid.error());
+    const auto read = *laid | std::views::transform(&Laid::name) | std::ranges::to<std::set<std::string>>();
+    return laid_out(*place.history, place.at(), read, keeping);
+}
+
+// What the laid out versions that stay were made from, so that the next one can be told from them. One whose history
+// is not all there does not stay, nor what stands on it.
+void mark_kept(History& history, std::vector<LaidOut>& all, Marks& marks) {
+    std::set<std::string> lost;
+    for (auto& entry : all) {
+        if (!entry.stays || entry.in_use) continue;
+        Marks one;
+        if (!mark_tree(history, entry.tree, one)) {
+            entry.stays = false;
+            lost.insert(entry.name);
+            continue;
+        }
+        marks.trees.merge(one.trees);
+        marks.contents.merge(one.contents);
+    }
+    for (auto& entry : all) {
+        const auto base = base_of(entry.name);
+        if (base && !entry.in_use && lost.contains(*base)) entry.stays = false;
+    }
+}
+
+}  // namespace
+
+Result<std::vector<LaidOut>> Store::laid_out(const Keeping& keeping) {
+    const std::unique_lock alone {place_.history->adding()};
+    auto all = stock(place_, keeping);
+    if (!all) return std::unexpected(all.error());
+    for (auto& entry : *all) entry.scope = decode_name(entry.scope);
+    return all;
+}
+
+Result<Collected> Store::collect(const Keeping& keeping) {
     const std::unique_lock alone {place_.history->adding()};
     // Everything is marked before anything goes, from what the storage holds and nothing remembered: a
     // history that cannot be read loses nothing.
     place_.history->forget();
-    const auto marks = marks_of(place_);
+    auto marks = marks_of(place_);
     if (!marks) return std::unexpected(marks.error());
     // What is wanted and missing is damage, and damage is said before anything goes.
     for (const auto& id : marks->contents) {
@@ -707,11 +752,12 @@ Result<Collected> Store::collect() {
         if (!there) return std::unexpected(there.error());
         if (!*there) return fail(Cause::damaged, "the store lacks " + id.text() + ": nothing was removed");
     }
-    // Laid out trees are made again when asked for, and their second names hold contents. Those a branch reads stay.
-    const auto laid = working_laid(place_);
+    // Laid out trees are made again when asked for, and their second names hold contents. Those a branch reads stay,
+    // and those the caller has kept.
+    auto laid = stock(place_, keeping);
     if (!laid) return std::unexpected(laid.error());
-    const auto read = *laid | std::views::transform(&Laid::name) | std::ranges::to<std::set<std::string>>();
-    if (auto cleared = clear_laid(*place_.history, place_.at(), read); !cleared) return std::unexpected(cleared.error());
+    mark_kept(*place_.history, *laid, *marks);
+    if (auto cleared = clear_laid(*place_.history, place_.at(), *laid); !cleared) return std::unexpected(cleared.error());
     Storage& storage = place_.history->storage();
     Collected out;
     // What names goes before what is named.

@@ -54,14 +54,38 @@ bool can_keep_apart(kal_dir kept);
 // The directory that reads `base` and keeps changes in `at`/kept. Refused as busy while somebody holds one over the same.
 Result<Directory> apart_over(kal_dir base, const Base& area, const std::string& at);
 
-// Removes the laid out versions that are not among `read`, but for a layer that somebody still reads through, and what
-// such a one stands on.
-Result<void> clear_laid(History& history, const Base& area, const std::set<std::string>& read);
+// How much is kept of the laid out versions that nothing reads, so that the next laying out has something to be a layer
+// over. The limits are the caller's; as it stands nothing is kept.
+struct Keeping {
+    std::chrono::nanoseconds age { 0 };               // what was not used for longer goes; nought: nothing is kept
+    std::uint64_t            bytes { 0 };             // what is kept takes no more than this
+    std::uint32_t            free_percent { 0 };      // of the volume is left free, as far as removing what is kept does it
+};
+
+struct LaidOut {
+    std::string   scope;             // who used it last; empty where nothing is noted of it
+    std::string   name;              // beneath the area
+    ContentId     tree;
+    std::uint64_t bytes { 0 };       // about what it takes of the volume
+    std::int64_t  used_ns { 0 };     // since 1970
+    bool          layer { false };
+    bool          in_use { false };  // a branch reads it, or a program, or a layer that is in use stands on it
+    bool          stays { false };   // what is in use, and what `Keeping` leaves
+};
+
+// Every laid out version there is and what becomes of it: of each scope, and of each selection of names it shows, the
+// full one laid out last and the layer on it used last stay, within the limits; the least lately used goes first. `read`:
+// those the branches read. Nothing is removed. The scopes are encoded.
+Result<std::vector<LaidOut>> laid_out(History& history, const Base& area, const std::set<std::string>& read,
+                                      const Keeping& keeping);
+// Removes those of `all` that do not stay, and what was noted of them.
+Result<void> clear_laid(History& history, const Base& area, const std::vector<LaidOut>& all);
 
 }  // namespace luban::xfs
 
 module :private;
 
+import openkal.fs;        // the free room of a volume
 import luban.xfs.pack;    // kPackedMost: what of a full one takes room of its own
 import luban.xfs.rules;   // folded
 
@@ -442,6 +466,90 @@ bool stands_on(const Base& area, const std::string& name) {
     return !handle && handle.error().cause == Cause::busy;
 }
 
+// What is noted of the laid out versions, each with its scope.
+struct Record {
+    std::string scope;
+    Noted       noted;
+};
+Result<std::vector<Record>> all_noted(History& history) {
+    const auto names = history.storage().names("laid");
+    if (!names) return std::unexpected(names.error());
+    std::vector<Record> out;
+    for (const auto& name : *names) {
+        const auto value = history.storage().read(name);
+        if (!value) return std::unexpected(value.error());
+        const auto first = std::string_view{"laid/"}.size(), slash = name.find('/', first);
+        if (!*value || slash == name.npos) continue;
+        if (auto one = decode_noted(std::string_view{name}.substr(slash + 1), **value))
+            out.push_back({name.substr(first, slash - first), std::move(*one)});
+    }
+    return out;
+}
+
+// The names that are worth keeping: of each scope and selection the full one laid out last, and the whole layer on it
+// that was used last.
+Result<std::set<std::string>> last_of(const Base& area, const std::vector<Record>& records,
+                                      const std::map<std::string, LaidOut>& there) {
+    using Line = std::pair<std::string, std::string>;
+    std::map<Line, const Record*> fulls, layers;
+    for (const auto& r : records) {
+        if (base_of(r.noted.name) || !there.contains(r.noted.name)) continue;
+        auto& last = fulls[{r.scope, r.noted.what}];
+        if (!last || r.noted.made > last->noted.made) last = &r;
+    }
+    for (const auto& r : records) {
+        const auto base = base_of(r.noted.name);
+        if (!base || !there.contains(r.noted.name)) continue;
+        const auto full = fulls.find({r.scope, r.noted.what});
+        if (full == fulls.end() || full->second->noted.name != *base) continue;
+        const auto ready = look(area, r.noted.name + std::string{kReady});
+        if (!ready) return std::unexpected(ready.error());
+        if (ready->node != Node::file) continue;
+        auto& last = layers[{r.scope, r.noted.what}];
+        if (!last || r.noted.used > last->noted.used) last = &r;
+    }
+    std::set<std::string> out;
+    for (const auto* chosen : {&fulls, &layers})
+        for (const auto& [_, record] : *chosen) out.insert(record->noted.name);
+    return out;
+}
+
+// What of those that stay for later goes after all: what is too old, then the least lately used while they are too much
+// or the volume too full. A layer goes with what it stands on.
+void bound(std::map<std::string, LaidOut>& all, const Keeping& keeping, kal_dir volume) {
+    std::vector<LaidOut*> kept;
+    std::uint64_t total = 0, freed = 0;
+    for (auto& [_, one] : all) {
+        if (!one.stays) freed += one.bytes;
+        else if (!one.in_use) kept.push_back(&one), total += one.bytes;
+    }
+    // A layer is used no later than what it stands on, and comes before it.
+    std::ranges::sort(kept, [](const LaidOut* a, const LaidOut* b) {
+        return std::tuple{a->used_ns, !a->layer, std::string_view{a->name}}
+             < std::tuple{b->used_ns, !b->layer, std::string_view{b->name}};
+    });
+    std::uint64_t whole = 0, available = 0;
+    const bool told = keeping.free_percent != 0 && kal_fs_capacity(volume, &whole, &available) == kal_ok;
+    const std::uint64_t room = told ? whole / 100 * std::min<std::uint64_t>(keeping.free_percent, 100) : 0;
+    const auto old = now_ns() - keeping.age.count();
+    const auto leave = [&](LaidOut& one) {
+        if (!one.stays || one.in_use) return;
+        one.stays = false;
+        total -= one.bytes;
+        freed += one.bytes;
+    };
+    const auto goes = [&](LaidOut& one) {
+        leave(one);
+        if (one.layer) return;
+        for (auto* other : kept)
+            if (other->layer && base_of(other->name) == one.name) leave(*other);
+    };
+    for (auto* one : kept)
+        if (one->used_ns < old) goes(*one);
+    for (auto* one : kept)
+        if (total > keeping.bytes || (told && available + freed < room)) goes(*one);
+}
+
 }  // namespace
 
 std::optional<std::string> base_of(std::string_view name) {
@@ -609,42 +717,70 @@ Result<Shown> shown_by(History& history, const Base& area, const Showing& showin
     return lay_shown(history, area, showing, *tree);
 }
 
-Result<void> clear_laid(History& history, const Base& area, const std::set<std::string>& read) {
-    const auto there = look(area, "frozen");
-    if (!there) return std::unexpected(there.error());
-    if (there->node != Node::directory) return {};
+Result<std::vector<LaidOut>> laid_out(History& history, const Base& area, const std::set<std::string>& read,
+                                      const Keeping& keeping) {
     const std::lock_guard one {history.laying_out()};
+    const auto frozen = look(area, "frozen");
+    if (!frozen) return std::unexpected(frozen.error());
+    if (frozen->node != Node::directory) return std::vector<LaidOut>{};
     const auto names = list(area, "frozen");
     if (!names) return std::unexpected(names.error());
-    // What is held is not in use for that.
+    // What this store holds open is not in use for that.
+    history.layers().clear();
+    std::map<std::string, LaidOut> all;
+    for (const auto& [file, _] : *names) {
+        const auto name = std::string{kFrozen} + file;
+        LaidOut entry {{}, name, tree_of_laid(name).value_or(ContentId{})};
+        entry.layer  = base_of(name).has_value();
+        entry.in_use = read.contains(name);
+        all.emplace(name, std::move(entry));
+    }
+    const auto records = all_noted(history);
+    if (!records) return std::unexpected(records.error());
+    for (const auto& r : *records) {
+        const auto at = all.find(r.noted.name);
+        if (at == all.end() || r.noted.used < at->second.used_ns) continue;
+        at->second.scope   = r.scope;
+        at->second.bytes   = r.noted.bytes;
+        at->second.used_ns = r.noted.used;
+    }
+    for (auto& [name, entry] : all)
+        if (entry.layer && !entry.in_use) entry.in_use = stands_on(area, name);
+    // What a layer in use stands on is in use.
+    for (const auto& [name, entry] : all) {
+        if (!entry.layer || !entry.in_use) continue;
+        if (const auto under = all.find(*base_of(name)); under != all.end()) under->second.in_use = true;
+    }
+    for (auto& [_, entry] : all) entry.stays = entry.in_use;
+    if (keeping.age > keeping.age.zero()) {
+        const auto last = last_of(area, *records, all);
+        if (!last) return std::unexpected(last.error());
+        for (const auto& name : *last) all.at(name).stays = true;
+        bound(all, keeping, area.directory);
+    }
+    return all | std::views::values | std::ranges::to<std::vector>();
+}
+
+Result<void> clear_laid(History& history, const Base& area, const std::vector<LaidOut>& all) {
+    const std::lock_guard one {history.laying_out()};
     history.layers().clear();
     history.laid_as().clear();
-    auto needed = read;
-    for (const auto& name : read)
-        if (const auto base = base_of(name)) needed.insert(*base);
-    std::vector<std::string> going;
-    for (const auto& [file, _] : *names) {
-        const auto name = std::string{kFrozen} + file;
-        const auto base = base_of(name);
-        if (!base || needed.contains(name)) continue;
-        if (stands_on(area, name)) needed.insert(*base), needed.insert(name);
-        else going.push_back(name);
-    }
-    for (const auto& [file, _] : *names) {
-        const auto name = std::string{kFrozen} + file;
-        if (!base_of(name) && !needed.contains(name)) going.push_back(name);
-    }
+    std::set<std::string> stay;
+    for (const auto& entry : all)
+        if (entry.stays) stay.insert(entry.name);
     // Layers first: an end here leaves no layer without what it stands on.
-    for (const auto& name : going) {
-        history.laid().erase(name);
-        if (auto removed = remove_all(area, name); !removed) return removed;
+    for (const bool layers : {true, false}) {
+        for (const auto& entry : all) {
+            if (entry.stays || entry.layer != layers) continue;
+            history.laid().erase(entry.name);
+            if (auto removed = remove_all(area, entry.name); !removed) return removed;
+        }
     }
-    const auto scopes = history.storage().names("laid");
-    if (!scopes) return std::unexpected(scopes.error());
-    for (const auto& noted : *scopes) {
-        const auto name = std::string{kFrozen} + noted.substr(noted.rfind('/') + 1);
-        if (std::ranges::contains(going, name))
-            if (auto erased = history.storage().erase(noted); !erased) return erased;
+    const auto noted = history.storage().names("laid");
+    if (!noted) return std::unexpected(noted.error());
+    for (const auto& name : *noted) {
+        if (stay.contains(std::string{kFrozen} + name.substr(name.rfind('/') + 1))) continue;
+        if (auto erased = history.storage().erase(name); !erased) return erased;
     }
     return {};
 }

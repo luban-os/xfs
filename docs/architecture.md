@@ -65,7 +65,12 @@ openkal
    the way for that is written down first, and `put_right` gives them their names back where the writing was ended
    between the two: before a directory is recorded, and before it is written again. It is the store that says so
    (`writing/<scope>/<name>`), never the directory: a repository may come with one of such a name, which is any other.
-6. `Store::collect` removes what no name and no working directory needs; `Store::forget` lets go of a directory.
+6. `Store::collect` removes what no name and no working directory needs; `Store::forget` lets go of a directory. A
+   laid out version that no branch or program reads goes too, unless the caller has it kept (`Keeping`): for each
+   scope and each selection of names, the full one laid out last and the layer on it used last, while they are no
+   older than `age`, take no more than `bytes` together and leave `free_percent` of the volume free, the least lately
+   used going first. xfs has no limits of its own: without them nothing is kept. `Store::laid_out` says what there is
+   and what would stay, removing nothing.
 
 A file that whoever records may not read is left out of the version, and noted.
 
@@ -121,6 +126,7 @@ The CI gate (`mtest gate`) fails when a requirement of `tests/ledgers/requiremen
 | Only what is as expected is written over, and it can be had again | `XFS-WRITE-BACK`, `tests/e2e/joining.cpp` |
 | An end at any point of a writing leaves every file its name | `XFS-WRITE-BACK-ENDED`, `tests/e2e/joining.cpp` |
 | A layer holds what a full one would | `XFS-LAYER`, `XFS-LAYER-HELD`, `tests/e2e/layering.cpp` |
+| What the caller has kept stays within its limits, and nothing in use goes | `XFS-KEEP`, `tests/e2e/layering.cpp` |
 | A program works in a branch over a layer | `XFS-LAYER-PROGRAM`, `tests/e2e/layering.cpp` |
 | A link put in the way leads nowhere outside | `XFS-NO-WAY-OUT`, `tests/e2e/leading.cpp` |
 | Collecting removes nothing that is needed | `XFS-COLLECT`, `tests/e2e/joining.cpp` |

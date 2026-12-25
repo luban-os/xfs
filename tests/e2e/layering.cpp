@@ -569,3 +569,118 @@ E2E Xfs__LayersHoldWhatFullOnesDo{"Xfs.LayersHoldWhatFullOnesDo", tag{"layer"}, 
     // Most of them were layers, or nothing was tried.
     expect(layered > 500u) << layered;
 }};
+
+namespace {
+
+// What a caller that keeps the last ones for a week passes.
+const xfs::Keeping kWeek {std::chrono::days{7}, std::uint64_t{10} << 30, 0};
+
+// How many are in use, stay without that, and go.
+std::string said(const std::vector<xfs::LaidOut>& all) {
+    std::size_t used = 0, kept = 0, gone = 0;
+    for (const auto& one : all) ++(one.in_use ? used : one.stays ? kept : gone);
+    return std::format("{} in use, {} kept, {} going", used, kept, gone);
+}
+
+}  // namespace
+
+E2E Xfs__TheLastOneStaysForTheNext{"Xfs.TheLastOneStaysForTheNext", tag{"keep"}, clause{"XFS-KEEP"}, [] {
+    if (!keeps_apart()) skip("changes are not kept apart here: no version is laid out to be read");
+    World w;
+    fill(w.project.get(), 100);
+    static_cast<void>(w.derive(w.record(), "one"));
+    write(w.project.get(), "d1/f1", "second");
+    static_cast<void>(w.derive(w.record(), "two"));
+    write(w.project.get(), "d2/f2", "third");
+    {
+        const auto three = w.derive(w.record(), "three");
+        // What a branch reads is in use, and so is what that stands on; of the rest the layer used last would stay.
+        must(w.scope().drop("one"));
+        must(w.scope().drop("two"));
+        expect(eq(said(must(w.store.laid_out(kWeek))), std::string{"2 in use, 0 kept, 1 going"}));
+        expect(eq(said(must(w.store.laid_out())), std::string{"2 in use, 0 kept, 1 going"}));
+    }
+    must(w.scope().drop("three"));
+    const auto asked = must(w.store.laid_out(kWeek));
+    expect(eq(said(asked), std::string{"0 in use, 2 kept, 1 going"}));
+    expect(std::ranges::all_of(asked, [](const xfs::LaidOut& one) { return one.scope == "project" && one.bytes != 0; }));
+    // Asking removes nothing.
+    expect(laid(w).full.size() == 1 && laid(w).layers.size() == 2);
+    static_cast<void>(must(w.store.collect(kWeek)));
+    expect(laid(w).full.size() == 1 && laid(w).layers.size() == 1);
+    // The next one is a layer over what stayed, after the store was closed too.
+    w.reopen();
+    write(w.project.get(), "d3/f3", "fourth");
+    const auto four = w.derive(w.record(), "four");
+    expect(eq(w.placed(), 3u));    // the three that differ from the full one
+    expect(eq(held_in(four.directory()), held_in(w.project.get())));
+}};
+
+E2E Xfs__WhatIsKeptIsWithinTheCallersLimits{"Xfs.WhatIsKeptIsWithinTheCallersLimits", tag{"keep"}, clause{"XFS-KEEP"}, [] {
+    if (!keeps_apart()) skip("changes are not kept apart here: no version is laid out to be read");
+    World w;
+    const Dir other = scratch("other");
+    fill(w.project.get(), 40);
+    fill(other.get(), 50);
+    auto first = w.scope();
+    auto second = must(w.store.scope("second"));
+    const auto a = w.record();
+    const auto b = must(second.record(other.get(), "b")).version;
+    static_cast<void>(must(first.freeze(a)));
+    static_cast<void>(must(second.freeze(b)));
+    static_cast<void>(must(first.freeze(a)));    // used again: the second is now the one unused longest
+
+    const auto all = must(w.store.laid_out(kWeek));
+    expect(fatal(eq(said(all), std::string{"0 in use, 2 kept, 0 going"})));
+    const auto of = [&](const std::string& scope) {
+        return std::ranges::find(all, scope, &xfs::LaidOut::scope)->bytes;
+    };
+    expect(eq(of("project"), 40 * 4096u) && eq(of("second"), 50 * 4096u));
+
+    const auto stays = [&](const xfs::Keeping& keeping) {
+        std::string out;
+        for (const auto& one : must(w.store.laid_out(keeping)))
+            if (one.stays) out += one.scope + " ";
+        return out;
+    };
+    auto limit = kWeek;
+    limit.bytes = 89 * 4096;    // one byte short of both, whichever way it is counted
+    expect(eq(stays(limit), std::string{"project "}));
+    limit.bytes = 39 * 4096;
+    expect(eq(stays(limit), std::string{}));
+    limit = kWeek;
+    limit.age = std::chrono::nanoseconds{1};
+    expect(eq(stays(limit), std::string{}));
+    limit = kWeek;
+    limit.free_percent = 100;    // no volume has that much
+    expect(eq(stays(limit), std::string{}));
+    expect(eq(stays({}), std::string{}));
+
+    limit = kWeek;
+    limit.bytes = 89 * 4096;
+    static_cast<void>(must(w.store.collect(limit)));
+    expect(eq(laid(w).full.size(), 1u));
+    // A scope that is forgotten keeps nothing.
+    expect(must(w.store.forget("project")));
+    static_cast<void>(must(w.store.collect(kWeek)));
+    expect(laid(w).full.empty() && laid(w).layers.empty());
+}};
+
+// What a kept one was made from is what the next is told from: it stays though the history no longer needs it. In
+// memory, where what is removed is gone at once.
+E2E Xfs__WhatIsKeptCanStillBeToldApart{"Xfs.WhatIsKeptCanStillBeToldApart", tag{"keep"}, clause{"XFS-KEEP"}, [] {
+    if (!keeps_apart()) skip("changes are not kept apart here: no version is laid out to be read");
+    const Dir area = scratch("area"), project = scratch("project");
+    auto store = must(xfs::Store::with(xfs::memory_storage(), area.get()));
+    xfs::Rules rules;
+    rules.keep = 1;    // of the records only the last
+    auto scope = must(store.scope("short", rules));
+    fill(project.get(), 100);
+    static_cast<void>(must(scope.freeze(must(scope.record(project.get(), "1")).version)));
+    write(project.get(), "d1/f1", "second");
+    const auto second = must(scope.record(project.get(), "2")).version;
+    expect(must(store.collect(kWeek)).versions.count != 0u);
+    const auto frozen = must(scope.freeze(second));
+    expect(eq(store.work().placed, 101u));
+    expect(eq(held_in(frozen.get()), held_in(project.get())));
+}};

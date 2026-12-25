@@ -159,8 +159,8 @@ names recorded, `u` hidden, `r` read-only, `O` the only names shown, `x` names o
 could not hold. An item that begins with `!` takes what it names out of its list.
 
 The name of a laid out version is its tree, followed where not all of it is shown by `-` and 16 hex digits
-of the SHA-256 of the names left out. Collecting removes those that no branch reads, and they are made again
-when asked for.
+of the SHA-256 of the names left out. Collecting removes those that no branch or program reads, but for what the
+caller has kept for the next laying out, whose trees stay with them; they are made again when asked for.
 
 A layer's directory holds `kept/`, what the environment keeps of its changes, and the empty file `ready`, which is
 made after the last name that differs: without it the layer is not read. Its name says the tree it shows, the full one
