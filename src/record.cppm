@@ -8,7 +8,8 @@ export import luban.xfs.history;
 
 export namespace luban::xfs {
 
-// Something a version does not hold as the directory does. Said, never passed over.
+// Something a version does not hold as the directory does: a file that whoever records may not read, among others. Said, never
+// passed over.
 struct Note {
     std::string path;
     std::string what;
@@ -67,6 +68,8 @@ namespace luban::xfs {
 
 namespace {
 
+constexpr std::string_view kUnreadable = "may not be read: not recorded";
+
 struct Seen {
     Info        info;
     std::string target;           // of a link
@@ -117,6 +120,10 @@ Result<Look> scan(kal_dir directory, const Classify& classify) {
         const auto in    = open_directory(directory, at);
         const auto names = in ? list(*in, at) : Result<Names>{std::unexpected(in.error())};
         // Gone since it was listed above, or something else by now: another pass will see.
+        if (!names && !at.empty() && names.error().cause == Cause::not_allowed && !is_gone(directory, at, names.error())) {
+            out.notes.push_back({at, std::string{kUnreadable}});
+            continue;
+        }
         if (!names && (at.empty() || !is_gone(directory, at, names.error()))) return std::unexpected(names.error());
         if (!names) {
             out.moved = true;
@@ -198,6 +205,7 @@ Result<Stored> take(History& history, In& in, const std::string& path, const Inf
 struct Copied {
     Cached cached;
     bool   gone { false };      // not there, or not a file any more
+    bool   closed { false };    // there, and not to be read
     bool   moved { false };     // another length than it was said to have
     bool   recent { false };    // too new to be trusted by its time alone
 };
@@ -218,8 +226,10 @@ Result<Copied> copy(History& history, In& in, const std::string& path, const Inf
     stated.executable = right;
     const auto stored = take(history, in, path, stated, keep);
     if (!stored) {
-        if (!in.gone(path, stored.error())) return std::unexpected(stored.error());
-        return Copied{{}, true};
+        if (in.gone(path, stored.error())) return Copied{{}, true};
+        // It is the file that may not be read, and not the store that may not be written.
+        if (const auto again = in.file(path); !again && again.error().cause == Cause::not_allowed) return Copied{.cached = {}, .closed = true};
+        return std::unexpected(stored.error());
     }
     Copied out {{stored->size, info.modified_ns, info.changed_ns, info.identity, info.modified_ns, right, stored->id}};
     out.moved  = stored->size != info.size;
@@ -283,7 +293,8 @@ Result<bool> copy_all(History& history, kal_dir directory, const Look& look_, co
         const auto& path = *files[i].first;
         const auto& one  = copied[i];
         steady = steady && !one.gone && !one.moved;
-        if (one.gone) continue;
+        if (one.closed) out.notes.push_back({path, std::string{kUnreadable}});
+        if (one.gone || one.closed) continue;
         out.listing.emplace(path, file_entry(one.cached.content, one.cached.size, one.cached.stated_ns,
                                              one.cached.executable));
         if (one.recent) newly.push_back(path);
@@ -388,7 +399,7 @@ Result<Snapshot> snapshot(History& history, kal_dir directory, const Classify& c
         const auto copied = copy_all(history, directory, *first, known, effort.keep, out, newly);
         if (!copied) return std::unexpected(copied.error());
         if (effort.between) effort.between();
-        out.notes = first->notes;
+        out.notes.insert(out.notes.begin(), first->notes.begin(), first->notes.end());
         note_shared(first->found, out.notes);
         if (effort.passes == 1 || (effort.known && effort.known(out.listing))) return out;
         auto second = scan(directory, classify);

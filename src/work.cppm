@@ -691,7 +691,10 @@ Result<WorkingDirectory::State::Collected> WorkingDirectory::State::collect(bool
     auto before = history.listing(base.tree);
     if (!before) return std::unexpected(before.error());
     if (!apart.laid.empty()) expect(*before, view, *known);
+    if (keep)
+        if (const auto right = put_right(history, files.get()); !right) return std::unexpected(right.error());
     const Classify choose = [&view](std::string_view path, Node node) {
+        if (is_a_writings(path)) return Take::ignore;
         const bool directory = node == Node::directory;
         const auto standing = view.of(path, directory);
         if (standing == Standing::plain || standing == Standing::read_only) return Take::record;

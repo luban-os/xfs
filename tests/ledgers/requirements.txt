@@ -72,12 +72,20 @@ XFS-MERGE
 # names the caller has settled are in the merged version as stated, and are no conflict
 XFS-MERGE-SETTLED
 
+# whoever says which side they prefer has it where both changed the same, line by line within a text; the rest comes
+# from both, and nothing the preferred side never saw is lost
+XFS-MERGE-PREFER
+
 # how two texts differ is written as `diff -u` writes it: applied to the one it gives the other
 XFS-DIFFERENCE
 
 # a version is written into a directory only when what it changes there still is what is expected; the rest
 # stays as it is, nothing that no version holds is removed, and what was there can be had again
 XFS-WRITE-BACK
+
+# a writing that is ended at any point leaves no file without its name: it has it again before the directory is
+# recorded or written once more
+XFS-WRITE-BACK-ENDED
 
 # collecting removes only what no branch, kept version or working directory needs, removes nothing when
 # the history cannot be read, and what is used is accounted for

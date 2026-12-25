@@ -57,10 +57,15 @@ openkal
 2. `Scope::derive` makes a branch at a version and its directory; the worker writes in `directory()`.
 3. `WorkingDirectory::commit` records what changed and moves the branch; `changes()` only lists it.
 4. `Scope::merge` (`merge_trees`) joins two versions over their base, by file, and by line (`merge_lines`) in text
-   files of at most 8 MiB. Conflicts are listed with all three sides, and the merged tree has ours.
+   files of at most 8 MiB. Conflicts are listed with all three sides, and the merged tree has ours. A side that is
+   preferred decides the lines and files both changed, and no others.
 5. `Scope::write_back` records what the target holds, then refuses, changing nothing, if a path that has to change
-   is not as expected. New files are staged inside the directory and renamed into place.
-6. `Store::collect` removes what no name and no working directory needs.
+   is not as expected. New files are staged inside the directory and renamed into place. Which files are moved out of
+   the way for that is written down first (`names`), and `put_right` gives them their names back where the writing was
+   ended between the two: before a directory is recorded, and before it is written again.
+6. `Store::collect` removes what no name and no working directory needs; `Store::forget` lets go of a directory.
+
+A file that whoever records may not read is left out of the version, and noted.
 
 How a change is noticed: `snapshot` (`record.cppm`) lists every directory and reads only the files whose size, times,
 identity or right to execute differ from what was noted when they were last read (`Cache`). A file modified within
@@ -95,6 +100,7 @@ The CI gate (`mtest gate`) fails when a requirement of `tests/ledgers/requiremen
 | A commit records exactly what changed | `XFS-CHANGES`, `tests/e2e/deriving.cpp` |
 | An end at any step leaves every name at a whole version | `XFS-STORE-ORDER`, `tests/e2e/storing.cpp` |
 | Only what is as expected is written over, and it can be had again | `XFS-WRITE-BACK`, `tests/e2e/joining.cpp` |
+| An end at any point of a writing leaves every file its name | `XFS-WRITE-BACK-ENDED`, `tests/e2e/joining.cpp` |
 | A link put in the way leads nowhere outside | `XFS-NO-WAY-OUT`, `tests/e2e/leading.cpp` |
 | Collecting removes nothing that is needed | `XFS-COLLECT`, `tests/e2e/joining.cpp` |
 | Layers, dependencies, no platform code | `tools/lint.py` |

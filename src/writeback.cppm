@@ -36,6 +36,14 @@ struct WriteBack {
 // where the history holds the contents of all of it; otherwise it stays, whole, and is noted.
 Result<WrittenBack> write_back(History& history, kal_dir to, const WriteBack& what);
 
+// A writing that was ended from outside may have moved a file out of the way and not put the next in its place: it has its
+// name again after this, and what else such a one left goes where the history holds the contents of all of it. How many files
+// had no name. A writing that goes on is left alone. A directory is recorded after this and not before, or those would be
+// missing in it.
+Result<std::size_t> put_right(History& history, kal_dir to);
+// Whether a name at the top of a directory is a writing's own.
+bool is_a_writings(std::string_view name);
+
 }  // namespace luban::xfs
 
 module :private;
@@ -184,6 +192,45 @@ Result<void> set_aside(kal_dir to, const std::string& path, kal_dir staging, con
 
 // The names moved out of the way so far, and which each has in the writing's own directory.
 using Aside = std::vector<std::pair<std::string, std::string>>;
+std::string aside_name(std::size_t n) { return std::format("old-{}", n); }
+
+// Which name each will have there, written down before the first of them moves: a line for each path, `<bytes> <path>`, in the
+// order of the numbers. The file is locked while the writing goes on.
+constexpr std::string_view kNames = "names";
+
+std::string encode_names(const std::vector<std::string>& paths) {
+    std::string out;
+    for (const auto& path : paths) out += std::format("{} {}\n", path.size(), path);
+    return out;
+}
+// Whoever else writes in the directory may have written it: a name that leads out of that is none.
+bool is_beneath(std::string_view path) {
+    return !path.empty() && std::ranges::none_of(path | std::views::split('/'), [](auto part) {
+        const std::string_view name {part};
+        return name.empty() || name == "." || name == "..";
+    });
+}
+std::vector<std::string> decode_names(std::string_view text) {
+    std::vector<std::string> out;
+    while (!text.empty()) {
+        std::size_t length = 0;
+        const auto [last, problem] = std::from_chars(text.data(), text.data() + text.size(), length);
+        const auto from = static_cast<std::size_t>(last - text.data()) + 1;
+        if (problem != std::errc{} || from + length >= text.size() || text[from - 1] != ' ' || text[from + length] != '\n') break;
+        out.emplace_back(text.substr(from, length));
+        text.remove_prefix(from + length + 1);
+    }
+    return out;
+}
+Result<File> write_names(kal_dir staging, const std::vector<std::string>& paths) {
+    auto file = File::open(staging, kNames, kal::fs::open::read | kal::fs::open::write | kal::fs::open::create | kal::fs::open::exclusive);
+    if (!file) return file;
+    static_cast<void>(kal::fs::lock_range(file->get(), 0, 0, kal::fs::lock::exclusive));    // where the volume can
+    const auto text = encode_names(paths);
+    if (auto written = file->write(std::as_bytes(std::span{text})); !written) return std::unexpected(written.error());
+    if (auto flushed = file->flush(); !flushed) return std::unexpected(flushed.error());
+    return file;
+}
 
 Result<void> apply(History& history, kal_dir to, kal_dir staging, const Plan& p, const Listing& now,
                    const Listing& target, const Cache& read, Time time, Aside& aside, WrittenBack& out) {
@@ -191,9 +238,12 @@ Result<void> apply(History& history, kal_dir to, kal_dir staging, const Plan& p,
     for (std::size_t i = 0; i < p.place.size(); ++i)
         if (auto staged = stage(history, staging, std::format("new-{}", i), target.at(p.place[i]), time); !staged)
             return staged;
-    std::set<std::string_view> replaced(p.remove.begin(), p.remove.end());
+    std::map<std::string_view, std::size_t> replaced;
+    for (std::size_t i = 0; i < p.remove.size(); ++i) replaced.emplace(p.remove[i], i);
+    const auto names = write_names(staging, p.remove);
+    if (!names) return std::unexpected(names.error());
     const auto move_aside = [&](const std::string& path) {
-        const auto where = std::format("old-{}", aside.size());
+        const auto where = aside_name(replaced.at(path));
         auto moved = set_aside(to, path, staging, where, read, now);
         if (moved) aside.emplace_back(path, where);
         return moved;
@@ -244,6 +294,7 @@ Result<bool> all_held(History& history, kal_dir to, const std::string& at) {
         if (!names) return std::unexpected(names.error());
         for (const auto& [name, info] : *names) {
             const auto path = directory + "/" + name;
+            if (directory == at && name == kNames) continue;    // it holds nobody's contents
             ContentId id;
             if (info.node == Node::directory) {
                 todo.push_back(path);
@@ -299,14 +350,51 @@ bool put_back(kal_dir to, kal_dir staging, const Aside& aside) {
 
 }  // namespace
 
+bool is_a_writings(std::string_view name) { return name.starts_with(kStaging); }
+
+Result<std::size_t> put_right(History& history, kal_dir to) {
+    const auto all = list(to, "");
+    if (!all) return std::unexpected(all.error());
+    std::size_t put = 0;
+    for (const auto& [left, info] : *all) {
+        if (info.node != Node::directory || !is_a_writings(left)) continue;
+        auto staging = open_directory(to, left);
+        if (!staging) continue;
+        auto names = File::open(staging->get(), kNames, kal::fs::open::read | kal::fs::open::write);
+        if (!names) continue;    // it had not begun to move any
+        if (kal::fs::lock_range(names->get(), 0, 0, kal::fs::lock::exclusive) == kal_err_again) continue;
+        std::string text;
+        std::vector<std::byte> piece(1 << 16);
+        for (std::size_t n = 1; n != 0;) {
+            const auto got = names->read(piece);
+            if (!got) return std::unexpected(got.error());
+            text.append(reinterpret_cast<const char*>(piece.data()), n = *got);
+        }
+        Aside aside;
+        const auto paths = decode_names(text);
+        for (std::size_t i = 0; i < paths.size(); ++i) {
+            if (!is_beneath(paths[i])) continue;
+            const auto there = look(staging->get(), aside_name(i));
+            const auto now   = look(to, paths[i]);
+            if (there && there->node != Node::absent && now && now->node == Node::absent) aside.emplace_back(paths[i], aside_name(i));
+        }
+        put += aside.size();
+        if (!put_back(to, staging->get(), aside)) return fail(Cause::not_allowed, std::format("what an earlier writing moved into {} cannot be put back", left));
+        *names = File{}, *staging = Directory{};    // what is open is not removed everywhere
+        static_cast<void>(cleared(history, to, left));
+    }
+    return put;
+}
+
 Result<WrittenBack> write_back(History& history, kal_dir to, const WriteBack& what) {
+    if (const auto right = put_right(history, to); !right) return std::unexpected(right.error());
     const Patterns skip {what.rules.skip}, carry {what.rules.carry}, recorded {what.rules.only, false, true};
     const auto ours = [&](std::string_view path, bool directory) {
         if (skip.match(path) || carry.match(path)) return false;
         return recorded.empty() || recorded.match(path) || (directory && recorded.may_match_beneath(path));
     };
     const Classify choose = [&](std::string_view path, Node node) {
-        if (path.starts_with(kStaging)) return Take::present;
+        if (is_a_writings(path)) return Take::present;
         return ours(path, node == Node::directory) ? Take::record : Take::ignore;
     };
     auto now = snapshot(history, to, choose, what.known);

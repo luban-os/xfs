@@ -90,6 +90,11 @@ public:
 
     // `filter`: what the branches of this scope are given in place of some files (luban.xfs.work).
     Result<Scope> scope(std::string_view name, const Rules& rules = {}, Filter filter = {});
+    // The scopes there is something of.
+    Result<std::vector<std::string>> scopes();
+    // All that is known of a scope that has no branch, for a directory that is gone; what it held goes with the next collect().
+    // False, and nothing has changed, where it has one.
+    Result<bool> forget(std::string_view scope);
     // Removes what no branch, kept version or working directory needs.
     Result<Collected> collect();
     Result<Usage> usage();
@@ -296,11 +301,12 @@ Result<Recorded> Scope::record(kal_dir from, std::string label) {
     const Patterns only {rules_.only, false, true};
     const Classify choose = [&](std::string_view path, Node node) {
         // Never read into the store, and no version says they are there.
-        if (skip.match(path) || carry.match(path)) return Take::ignore;
+        if (skip.match(path) || carry.match(path) || is_a_writings(path)) return Take::ignore;
         if (only.empty() || only.match(path) || (node == Node::directory && only.may_match_beneath(path)))
             return Take::record;
         return Take::ignore;
     };
+    if (const auto right = put_right(history, from); !right) return std::unexpected(right.error());
     const auto ref  = "recorded/" + name_;
     const auto last = history.head(ref);
     if (!last) return std::unexpected(last.error());
@@ -500,6 +506,45 @@ Result<Scope> Store::scope(std::string_view name, const Rules& rules, Filter fil
             return std::unexpected(written.error());
     }
     return scope;
+}
+
+namespace {
+
+// The scope a name of one of the roots is of, encoded.
+std::string_view scope_in(std::string_view root, std::string_view name) {
+    name.remove_prefix(root.size() + 1);
+    return name.substr(0, name.find('/'));
+}
+
+}  // namespace
+
+Result<std::vector<std::string>> Store::scopes() {
+    std::set<std::string> out;
+    for (const auto root : kRoots) {
+        const auto names = place_.history->storage().names(root);
+        if (!names) return std::unexpected(names.error());
+        for (const auto& name : *names) out.insert(decode_name(scope_in(root, name)));
+    }
+    return out | std::ranges::to<std::vector>();
+}
+
+Result<bool> Store::forget(std::string_view scope) {
+    const auto part = encoded(scope);
+    if (!part) return std::unexpected(part.error());
+    Storage& storage = place_.history->storage();
+    std::vector<std::string> going {"cache/" + *part, "rules/" + *part};
+    for (const auto root : kRoots) {
+        const auto names = storage.names(root);
+        if (!names) return std::unexpected(names.error());
+        for (const auto& name : *names) {
+            if (scope_in(root, name) != *part) continue;
+            if (root == "scopes") return false;
+            going.push_back(name);
+        }
+    }
+    for (const auto& name : going)
+        if (auto gone = storage.erase(name); !gone) return std::unexpected(gone.error());
+    return true;
 }
 
 Result<Collected> Store::collect() {
