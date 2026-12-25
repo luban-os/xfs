@@ -299,14 +299,17 @@ Result<Recorded> Scope::record(kal_dir from, std::string label) {
     const Patterns skip {rules_.skip, !volume_has(from, kal::fs::case_sensitive)};
     const Patterns carry {rules_.carry, !volume_has(from, kal::fs::case_sensitive)};
     const Patterns only {rules_.only, false, true};
+    const auto writing = "writing/" + name_;
+    if (const auto right = put_right(history, writing, from); !right) return std::unexpected(right.error());
+    const auto writings = Writings::of(history, writing);
+    if (!writings) return std::unexpected(writings.error());
     const Classify choose = [&](std::string_view path, Node node) {
         // Never read into the store, and no version says they are there.
-        if (skip.match(path) || carry.match(path) || is_a_writings(path)) return Take::ignore;
+        if (skip.match(path) || carry.match(path) || writings->has(path)) return Take::ignore;
         if (only.empty() || only.match(path) || (node == Node::directory && only.may_match_beneath(path)))
             return Take::record;
         return Take::ignore;
     };
-    if (const auto right = put_right(history, from); !right) return std::unexpected(right.error());
     const auto ref  = "recorded/" + name_;
     const auto last = history.head(ref);
     if (!last) return std::unexpected(last.error());
@@ -380,12 +383,12 @@ Result<Merged> Scope::merge(const Version& base, const Version& ours, const Vers
 
 Result<WrittenBack> Scope::write_back(const Version& version, kal_dir to, const Version& expected, Time time) {
     const std::shared_lock adding {place_.history->adding()};
-    return xfs::write_back(*place_.history, to, {version, expected, rules_, "before/" + name_, known(), time});
+    return xfs::write_back(*place_.history, to, {version, expected, rules_, "before/" + name_, "writing/" + name_, known(), time});
 }
 
 Result<WrittenBack> Scope::write_back(const Version& version, WorkingDirectory& into, const Version& expected,
                                       Time time) {
-    return into.write_back({version, expected, rules_, "before/" + name_, known(), time});
+    return into.write_back({version, expected, rules_, "before/" + name_, "writing/" + name_, known(), time});
 }
 
 Result<Directory> Scope::freeze(const Version& version) {
@@ -533,6 +536,9 @@ Result<bool> Store::forget(std::string_view scope) {
     if (!part) return std::unexpected(part.error());
     Storage& storage = place_.history->storage();
     std::vector<std::string> going {"cache/" + *part, "rules/" + *part};
+    auto writings = storage.names("writing/" + *part);
+    if (!writings) return std::unexpected(writings.error());
+    going.append_range(std::move(*writings));
     for (const auto root : kRoots) {
         const auto names = storage.names(root);
         if (!names) return std::unexpected(names.error());

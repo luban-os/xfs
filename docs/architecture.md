@@ -61,8 +61,9 @@ openkal
    preferred decides the lines and files both changed, and no others.
 5. `Scope::write_back` records what the target holds, then refuses, changing nothing, if a path that has to change
    is not as expected. New files are staged inside the directory and renamed into place. Which files are moved out of
-   the way for that is written down first (`names`), and `put_right` gives them their names back where the writing was
-   ended between the two: before a directory is recorded, and before it is written again.
+   the way for that is written down first, and `put_right` gives them their names back where the writing was ended
+   between the two: before a directory is recorded, and before it is written again. It is the store that says so
+   (`writing/<scope>/<name>`), never the directory: a repository may come with one of such a name, which is any other.
 6. `Store::collect` removes what no name and no working directory needs; `Store::forget` lets go of a directory.
 
 A file that whoever records may not read is left out of the version, and noted.

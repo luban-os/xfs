@@ -344,13 +344,6 @@ Result<std::optional<Cached>> place_file(History& history, const Base& into, con
 
 bool not_held(const Error& error) { return error.cause == Cause::exists || error.cause == Cause::invalid; }
 
-std::string folded(std::string_view path) {
-    std::string out {path};
-    for (auto& c : out)
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    return out;
-}
-
 // Lays out what `wanted` takes of a listing in an empty directory that nobody else has yet. A name the volume
 // cannot hold beside another is left out and said.
 Result<Placed> lay_out(History& history, const Listing& listing, const Base& into,
@@ -591,6 +584,7 @@ struct WorkingDirectory::State {
     std::mutex  guard;
 
     std::string at() const { return home(scope, branch); }
+    std::string writing() const { return "writing/" + scope; }
 
     Result<void> save(const ContentId& pending = {}) {
         return write_state(place.at(), at(), {base.id, pending, true, lists, apart, given});
@@ -692,9 +686,11 @@ Result<WorkingDirectory::State::Collected> WorkingDirectory::State::collect(bool
     if (!before) return std::unexpected(before.error());
     if (!apart.laid.empty()) expect(*before, view, *known);
     if (keep)
-        if (const auto right = put_right(history, files.get()); !right) return std::unexpected(right.error());
-    const Classify choose = [&view](std::string_view path, Node node) {
-        if (is_a_writings(path)) return Take::ignore;
+        if (const auto right = put_right(history, writing(), files.get()); !right) return std::unexpected(right.error());
+    const auto writings = Writings::of(history, writing());
+    if (!writings) return std::unexpected(writings.error());
+    const Classify choose = [&](std::string_view path, Node node) {
+        if (writings->has(path)) return Take::ignore;
         const bool directory = node == Node::directory;
         const auto standing = view.of(path, directory);
         if (standing == Standing::plain || standing == Standing::read_only) return Take::record;
