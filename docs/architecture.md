@@ -24,7 +24,8 @@ branch is a directory made from one, and what changed is found by comparing the 
 
 ## Parts
 
-Each line uses only lines below it. `xfs-names` and `xfs-serve` are packages of their own (`modules/`).
+Each line uses only lines below it. `import luban.xfs;` brings all but `names` and `serve`, which are used without a
+history and are imported by their names.
 
 ```
 store
@@ -33,8 +34,8 @@ writeback, pack
 record
 history, compare
 storage, tree, rules
-content, files            xfs-serve
-error                     xfs-names
+content, files            serve
+error                     names
 openkal
 ```
 
@@ -46,9 +47,9 @@ openkal
 | `record` | what a directory holds now (`snapshot`) | history |
 | `history`, `compare`, `rules` | versions and names that move; what differs; which paths count | storage, tree |
 | `storage`, `disk`, `pack` | where objects are kept: the interface and memory; a directory; packs | files, content |
-| `files`, `tree`, `content`, `error` | names beneath a directory; the data; failures | xfs-names, openkal |
-| `luban.xfs-names` | opening by name from directory to directory, never through a link | openkal |
-| `luban.xfs-serve` | a directory presented over FUSE, as bytes: to a VM's device, say | xfs-names, openkal |
+| `files`, `tree`, `content`, `error` | names beneath a directory; the data; failures | names, openkal |
+| `names` | opening by name from directory to directory, never through a link | openkal |
+| `serve` | a directory presented over FUSE, as bytes: to a VM's device, say | names, openkal |
 
 ## How it goes
 

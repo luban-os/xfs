@@ -17,11 +17,11 @@ auto done  = work->commit("the task");
 scope->write_back(done->version, project_directory, first->version);
 ```
 
-| Package | What it holds |
+| Module | What it holds |
 |---|---|
 | `luban.xfs` | recording, branches, changes, merging, writing back, and collecting what nothing needs |
-| `luban.xfs-serve` (`modules/serve`) | answers to FUSE requests about a directory, as bytes |
-| `luban.xfs-names` (`modules/names`) | opening what has a name in a directory others write into, never through a link |
+| `luban.xfs.serve` | answers to FUSE requests about a directory, as bytes |
+| `luban.xfs.names` | opening what has a name in a directory others write into, never through a link |
 
 ## What it is not
 
