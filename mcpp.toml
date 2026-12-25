@@ -2,7 +2,7 @@
 [package]
 namespace   = "luban"
 name        = "xfs"
-version     = "0.1.0"
+version     = "0.2.0"
 description = "The versions of a directory: record, branch, list what changed, merge"
 license     = "Apache-2.0"
 repo        = "https://github.com/luban-os/xfs"
