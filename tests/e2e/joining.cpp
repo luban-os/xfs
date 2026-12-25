@@ -14,10 +14,16 @@ namespace {
 struct World {
     Dir          store_at = scratch("store");
     Dir          project  = scratch("project");
-    xfs::Store   store    = must(xfs::Store::open(store_at.get()));
+    std::shared_ptr<xfs::Storage> storage = must(xfs::directory_storage(store_at.get()));
+    xfs::Store   store    = must(xfs::Store::with(storage, store_at.get()));
     xfs::Scope   scope    = must(store.scope("p"));
 
     xfs::Version record(std::string label = "r") { return must(scope.record(project.get(), std::move(label))).version; }
+    // As a writing that goes on has said which files it moves out of the way: a line for each path, `<bytes> <path>`.
+    void goes_on(std::string_view name, std::string_view moves) {
+        must(storage->write(std::format("writing/p/{}", name), moves));
+        write(project.get(), std::format(".xfs-writing-{}/lock", name), "");
+    }
 };
 
 Lines said(const std::vector<xfs::Conflict>& conflicts) {
@@ -228,6 +234,60 @@ E2E Xfs__WhatTheCallerSettledIsNotMerged{"Xfs.WhatTheCallerSettledIsNotMerged", 
     expect(got == expected) << said(got);
 }};
 
+// Whoever says whose changes they want where both changed the same means those lines and those files, and not the rest of them;
+// and what the side they chose never saw is not lost by it.
+E2E Xfs__ASideIsPreferredWhereBothChangedTheSame{"Xfs.ASideIsPreferredWhereBothChangedTheSame", tag{"merge"}, clause{"XFS-MERGE-PREFER"}, [] {
+    World w;
+    const auto at = w.project.get();
+    write(at, "lines", "one\ntwo\nthree\nfour\nfive\n");
+    write(at, "binary", std::string{"\0base", 5});
+    write(at, "away", "v1");
+    write(at, "kept", "v1");
+    write(at, "removed/x", "x");
+    write(at, "replaced/x", "x");
+    write(at, "beneath/x", "x");
+    const auto base = w.record("base");
+    auto one = must(w.scope.derive(base, "one"));
+    auto two = must(w.scope.derive(base, "two"));
+    write(one.directory(), "lines", "ONE\ntwo\nTHREE\nfour\nfive\n");
+    write(two.directory(), "lines", "one\ntwo\n3\nfour\nFIVE\n");
+    write(one.directory(), "binary", std::string{"\0one", 4});
+    write(two.directory(), "binary", std::string{"\0two", 4});
+    write(one.directory(), "away", "v2");
+    remove(two.directory(), "away");
+    remove(one.directory(), "kept");
+    write(two.directory(), "kept", "v2");
+    remove(two.directory(), "removed");
+    write(one.directory(), "removed/mine", "never seen by the other");
+    remove(two.directory(), "beneath");
+    write(two.directory(), "beneath", "a file");
+    write(one.directory(), "beneath/x", "changed");
+    const auto ours = must(one.commit("one")).version, theirs = must(two.commit("two")).version;
+
+    const auto with = [&](xfs::Prefer prefer) {
+        const auto merged = must(w.scope.merge(base, ours, theirs, "m", {.prefer = prefer}));
+        expect(merged.conflicts.empty()) << said(merged.conflicts);
+        auto out = shape(must(w.scope.derive(merged.version, std::format("result-{}", static_cast<int>(prefer)))).directory());
+        out.erase("replaced"), out.erase("replaced/x");
+        return out;
+    };
+    const auto mine = with(xfs::Prefer::ours), other = with(xfs::Prefer::theirs);
+    expect(mine == Shape{{"away", "f v2"}, {"beneath", "d"}, {"beneath/x", "f changed"}, {"binary", std::string{"f \0one", 6}},
+                         {"lines", "f ONE\ntwo\nTHREE\nfour\nFIVE\n"}, {"removed", "d"}, {"removed/mine", "f never seen by the other"}}) << said(mine);
+    expect(other == Shape{{"beneath", "f a file"}, {"binary", std::string{"f \0two", 6}}, {"kept", "f v2"},
+                          {"lines", "f ONE\ntwo\n3\nfour\nFIVE\n"}, {"removed", "d"}, {"removed/mine", "f never seen by the other"}}) << said(other);
+
+    // A file in the place of a directory leaves no room for what was put there meanwhile: whoever prefers the file is told.
+    remove(two.directory(), "replaced");
+    write(two.directory(), "replaced", "a file");
+    write(one.directory(), "replaced/mine", "never seen by the other");
+    const auto now = must(one.commit("one")).version, then = must(two.commit("two")).version;
+    expect(must(w.scope.merge(base, now, then, "m", {.prefer = xfs::Prefer::ours})).conflicts.empty());
+    const auto left = must(w.scope.merge(base, now, then, "m", {.prefer = xfs::Prefer::theirs}));
+    expect(said(left.conflicts) == Lines{"kinds: replaced"}) << said(left.conflicts);
+    expect(there(must(w.scope.derive(left.version, "left")).directory(), "replaced/mine"));
+}};
+
 E2E Xfs__AVersionIsWrittenBackOnlyOverWhatIsExpected{"Xfs.AVersionIsWrittenBackOnlyOverWhatIsExpected", tag{"write-back"},
                                                      clause{"XFS-WRITE-BACK"}, [] {
     World w;
@@ -367,8 +427,9 @@ E2E Xfs__AWritingThatStoppedHalfWayIsFinished{"Xfs.AWritingThatStoppedHalfWayIsF
     // such directory holds something no version has.
     write(at, "a", "2");
     remove(at, "c");
+    w.goes_on("old", "1 c\n");
+    w.goes_on("kept", "");
     write(at, ".xfs-writing-old/new-1", "2");
-    write(at, ".xfs-writing-old/old-0", "1");
     write(at, ".xfs-writing-kept/new-0", "2");
     write(at, ".xfs-writing-kept/more/mine", "in no version");
     const auto written = must(w.scope.write_back(next, at, before));
@@ -380,6 +441,120 @@ E2E Xfs__AWritingThatStoppedHalfWayIsFinished{"Xfs.AWritingThatStoppedHalfWayIsF
     expect(there(at, ".xfs-writing-kept/new-0") && there(at, ".xfs-writing-kept/more/mine")) << "the rest stays, whole";
     expect(std::ranges::any_of(written.notes, [](const auto& n) { return n.path == ".xfs-writing-kept"; }));
     expect(std::ranges::none_of(written.notes, [](const auto& n) { return n.path == ".xfs-writing-old"; }));
+}};
+
+// A writing that was ended just when it had moved a file out of the way leaves the directory without it. Nobody is told that
+// somebody removed it: it has its name again before the directory is looked at.
+E2E Xfs__AFileAWritingMovedAwayHasItsNameAgain{"Xfs.AFileAWritingMovedAwayHasItsNameAgain", tag{"write-back"},
+                                               clause{"XFS-WRITE-BACK"}, clause{"XFS-WRITE-BACK-ENDED"}, [] {
+    World w;
+    const auto at = w.project.get();
+    for (const auto* name : {"a", "b", "deep/down/c", "goes"}) write(at, name, "1");
+    const auto before = w.record();
+    auto work = must(w.scope.derive(before, "agent"));
+    for (const auto* name : {"a", "b", "deep/down/c"}) write(work.directory(), name, "2");
+    remove(work.directory(), "goes");
+    const auto next = must(work.commit("run")).version;
+    const auto ended = [&] {
+        write(at, "a", "2");
+        remove(at, "b");
+        remove(at, "deep");
+        remove(at, "goes");
+        w.goes_on("x", "1 a\n1 b\n11 deep/down/c\n4 goes\n");
+        for (const auto& [name, bytes] : {std::pair{"old-0", "1"}, {"old-1", "1"}, {"old-2", "1"}, {"old-3", "1"}, {"new-1", "2"}, {"new-2", "2"}})
+            write(at, std::string{".xfs-writing-x/"} + name, bytes);
+    };
+    ended();
+    const auto found = w.record();
+    expect(shape(at) == Shape{{"a", "f 2"}, {"b", "f 1"}, {"deep", "d"}, {"deep/down", "d"}, {"deep/down/c", "f 1"}, {"goes", "f 1"}}) << said(shape(at));
+    // Merged with what it was to become nothing is in the way.
+    const auto merged = must(w.scope.merge(before, found, next, "m"));
+    expect(merged.conflicts.empty()) << said(merged.conflicts);
+
+    // One that is asked again without a look between finishes as well.
+    ended();
+    const auto written = must(w.scope.write_back(next, at, before));
+    expect(shape(at) == shape(work.directory()) && written.notes.empty()) << said(shape(at));
+
+    // One that was ended in the middle of a file has a part of it, which no version holds: that goes with the rest.
+    w.goes_on("z", "1 a\n");
+    write(at, ".xfs-writing-z/new-0", "the first ha");
+    static_cast<void>(w.record());
+    expect(!there(at, ".xfs-writing-z"));
+
+    // What cannot be read of the list moves nothing.
+    for (const auto* text : {"", "9 a\n", "x"}) {
+        w.goes_on("y", text);
+        write(at, ".xfs-writing-y/old-0", "of no version");
+        const auto was = shape(at);
+        static_cast<void>(w.record());
+        expect(shape(at) == was) << text;
+        remove(at, ".xfs-writing-y");
+    }
+}};
+
+// A directory that comes with a repository, or that a program in a branch makes, may have the name of a writing's. Nothing is moved by
+// what is in it, and it is recorded as any other.
+E2E Xfs__ADirectoryCalledAsAWritingsIsAnyOther{"Xfs.ADirectoryCalledAsAWritingsIsAnyOther", tag{"write-back"},
+                                               clause{"XFS-WRITE-BACK-ENDED"}, [] {
+    World w;
+    const auto at = w.project.get();
+    write(at, "a", "1");
+    for (const auto* text : {".xfs-writing-x/names", ".xfs-writing-x/lock"}) write(at, text, "5 hooks\n");
+    write(at, ".xfs-writing-x/old-0", "of somebody's");
+    const auto was = shape(at);
+    const auto before = w.record();
+    expect(shape(at) == was) << said(shape(at));
+    auto work = must(w.scope.derive(before, "agent"));
+    expect(shape(work.directory()) == was) << said(shape(work.directory()));
+    write(work.directory(), ".xfs-writing-z/old-0", "of the run's");
+    write(work.directory(), ".xfs-writing-z/names", "1 b\n");
+    const auto done = must(work.commit("run"));
+    expect(std::ranges::any_of(done.changes, [](const auto& c) { return c.path == ".xfs-writing-z/old-0"; })) << "it is told of";
+    must(w.scope.write_back(done.version, at, before));
+    expect(shape(at) == shape(work.directory()) && !there(at, "b") && !there(at, "hooks")) << said(shape(at));
+}};
+
+// A file has come where the directory of one that was moved away was: that one has no place any more, and holds up nothing.
+E2E Xfs__AFileMovedFromADirectoryThatIsAFileNow{"Xfs.AFileMovedFromADirectoryThatIsAFileNow", tag{"write-back"},
+                                                clause{"XFS-WRITE-BACK-ENDED"}, [] {
+    World w;
+    const auto at = w.project.get();
+    write(at, "d/x", "1");
+    write(at, "z", "1");
+    const auto before = w.record();
+    auto work = must(w.scope.derive(before, "agent"));
+    remove(work.directory(), "d");
+    write(work.directory(), "d", "a file");
+    write(work.directory(), "z", "2");
+    const auto next = must(work.commit("run")).version;
+    remove(at, "d");
+    write(at, "d", "a file");
+    w.goes_on("x", "3 d/x\n1 z\n");
+    write(at, ".xfs-writing-x/old-0", "1");
+    write(at, ".xfs-writing-x/new-1", "2");
+    static_cast<void>(w.record());
+    expect(shape(at) == Shape{{"d", "f a file"}, {"z", "f 1"}}) << said(shape(at));
+    const auto written = must(w.scope.write_back(next, at, before));
+    expect(shape(at) == shape(work.directory()) && written.notes.empty()) << said(shape(at));
+    // All of it can be had again.
+    must(w.scope.write_back(before, at, next));
+    expect(shape(at) == Shape{{"d", "d"}, {"d/x", "f 1"}, {"z", "f 1"}}) << said(shape(at));
+}};
+
+E2E Xfs__AFileComesByAnotherSpellingOfItsName{"Xfs.AFileComesByAnotherSpellingOfItsName", tag{"write-back"}, clause{"XFS-WRITE-BACK"}, [] {
+    World w;
+    const auto at = w.project.get();
+    write(at, "Readme.md", "1");
+    write(at, "Docs/a", "1");
+    const auto before = w.record();
+    auto work = must(w.scope.derive(before, "agent"));
+    for (const auto* old : {"Readme.md", "Docs"}) remove(work.directory(), old);
+    write(work.directory(), "README.md", "1");
+    write(work.directory(), "docs/a", "2");
+    const auto next = must(work.commit("run")).version;
+    must(w.scope.write_back(next, at, before));
+    expect(shape(at) == Shape{{"README.md", "f 1"}, {"docs", "d"}, {"docs/a", "f 2"}}) << said(shape(at));
 }};
 
 E2E Xfs__AWritingNeverTakesWhatNoVersionHolds{"Xfs.AWritingNeverTakesWhatNoVersionHolds", tag{"write-back"},
@@ -427,7 +602,7 @@ E2E Xfs__CollectingLeavesWhatIsNeededAndSaysWhatIsUsed{"Xfs.CollectingLeavesWhat
     expect(must(w.store.collect()).versions == xfs::Amount{});
 
     must(w.scope.keep("release", first));
-    expect(must(w.scope.kept("release")) == first && !must(w.scope.kept("another")));
+    expect(must(w.scope.kept("release")) == first && !must(w.scope.kept("another")) && must(w.scope.keeps()) == Lines{"release"});
     // A copy: a branch kept apart reads a laid out tree, which stays with it.
     auto work = must(w.scope.derive(third, "agent", {}, std::nullopt, xfs::Way::copy));
     static_cast<void>(must(w.scope.freeze(second)));
@@ -497,7 +672,8 @@ E2E Xfs__AVersionIsLaidOutToBeReadOnly{"Xfs.AVersionIsLaidOutToBeReadOnly", tag{
     expect(eq(node(frozen.get(), "d/b").modified, std::int64_t{2'000'000'000}));
     if (volume_has(frozen.get(), kal::fs::read_only)) expect(!try_write(frozen.get(), "a", "written through"));
     // Laid out before the store was opened, it may have been cut short by a loss of power: it is made whole.
-    w.store = must(xfs::Store::with(xfs::memory_storage(), w.project.get()));    // both let the first one go
+    w.store = must(xfs::Store::with(xfs::memory_storage(), w.project.get()));    // all let the first one go
+    w.storage.reset();
     w.scope = must(w.store.scope("p"));
     w.store = must(xfs::Store::open(w.store_at.get()));
     w.scope = must(w.store.scope("p"));
@@ -544,6 +720,33 @@ private:
 };
 
 }  // namespace
+
+// Of a directory that is gone nothing is kept, once somebody says so; of one that has a branch all of it is.
+E2E Xfs__AScopeIsForgottenWithWhatItAloneHeld{"Xfs.AScopeIsForgottenWithWhatItAloneHeld", tag{"collect"}, clause{"XFS-COLLECT"}, [] {
+    World w;
+    write(w.project.get(), "both", "in both");
+    write(w.project.get(), "one", std::string(5000, '1'));
+    const auto one = w.record();
+    must(w.scope.keep("taken", one));
+    const Dir other_at = scratch("other");
+    write(other_at.get(), "both", "in both");
+    write(other_at.get(), "two", std::string(5000, '2'));
+    auto other = must(w.store.scope("o"));
+    const auto two = must(other.record(other_at.get(), "r")).version;
+    expect(must(w.store.scopes()) == Lines{"o", "p"});
+    {
+        auto work = must(other.derive(two, "agent"));
+        expect(!must(w.store.forget("o"))) << "it has a branch";
+    }
+    expect(must(w.store.forget("p")) && must(w.store.scopes()) == Lines{"o"});
+    must(w.store.collect());
+    expect(!w.scope.version(one.id).has_value() && must(w.scope.recorded()) == std::nullopt);
+    expect(shape(must(other.freeze(two)).get()) == Shape{{"both", "f in both"}, {"two", "f " + std::string(5000, '2')}});
+    // It begins again as any new one does.
+    must(w.scope.record(w.project.get(), "r"));
+    must(other.drop("agent"));
+    expect(must(w.store.forget("o")) && must(w.store.forget("never there")));
+}};
 
 UTest Xfs__CollectingWaitsForWhatIsBeingAdded{"Xfs.CollectingWaitsForWhatIsBeingAdded", tag{"collect"}, clause{"XFS-COLLECT"}, [] {
     const auto area    = scratch("meanwhile");
@@ -618,7 +821,7 @@ UTest Xfs__AWritingThatFailsLeavesEveryName{"Xfs.AWritingThatFailsLeavesEveryNam
     storage->allowed = 1;
     const auto full = scope.write_back(after, project.get(), before);
     expect(fatal(!full.has_value()));
-    expect(full.error().cause == xfs::Cause::no_space) << full.error().what;
+    expect(full.error().cause == xfs::Cause::no_space && !full.error().in_part) << full.error().what;
     expect(shape(project.get()) == was) << said(shape(project.get()));
 
     // Somebody writes a file after it was looked at: it stays as they wrote it, and no name is missing.

@@ -34,7 +34,8 @@ enum class Why : std::uint8_t {
     hidden,       // made under a name that is not shown: the real one stays
     read_only,    // changed, although it is only to be read
     carried,      // changed or made, but carried names are not recorded
-    unplaced      // made under a name this volume could not hold beside another
+    unplaced,     // made under a name this volume could not hold beside another
+    unreadable    // there, and may not be read: it counts as unchanged
 };
 std::string_view name_of(Why why);
 
@@ -344,13 +345,6 @@ Result<std::optional<Cached>> place_file(History& history, const Base& into, con
 
 bool not_held(const Error& error) { return error.cause == Cause::exists || error.cause == Cause::invalid; }
 
-std::string folded(std::string_view path) {
-    std::string out {path};
-    for (auto& c : out)
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    return out;
-}
-
 // Lays out what `wanted` takes of a listing in an empty directory that nobody else has yet. A name the volume
 // cannot hold beside another is left out and said.
 Result<Placed> lay_out(History& history, const Listing& listing, const Base& into,
@@ -591,6 +585,7 @@ struct WorkingDirectory::State {
     std::mutex  guard;
 
     std::string at() const { return home(scope, branch); }
+    std::string writing() const { return "writing/" + scope; }
 
     Result<void> save(const ContentId& pending = {}) {
         return write_state(place.at(), at(), {base.id, pending, true, lists, apart, given});
@@ -691,7 +686,12 @@ Result<WorkingDirectory::State::Collected> WorkingDirectory::State::collect(bool
     auto before = history.listing(base.tree);
     if (!before) return std::unexpected(before.error());
     if (!apart.laid.empty()) expect(*before, view, *known);
-    const Classify choose = [&view](std::string_view path, Node node) {
+    if (keep)
+        if (const auto right = put_right(history, writing(), files.get()); !right) return std::unexpected(right.error());
+    const auto writings = Writings::of(history, writing());
+    if (!writings) return std::unexpected(writings.error());
+    const Classify choose = [&](std::string_view path, Node node) {
+        if (writings->has(path)) return Take::ignore;
         const bool directory = node == Node::directory;
         const auto standing = view.of(path, directory);
         if (standing == Standing::plain || standing == Standing::read_only) return Take::record;
@@ -704,6 +704,13 @@ Result<WorkingDirectory::State::Collected> WorkingDirectory::State::collect(bool
     std::erase_if(out.after, [&](const auto& e) {
         return view.of(e.first, e.second.kind == Kind::directory) == Standing::carried;
     });
+    // What is there and may not be read was not removed: it is as the version has it, with all beneath it, and that is said.
+    for (const auto& path : now->closed) {
+        out.refused.push_back({path, Why::unreadable});
+        std::erase_if(out.notes, [&](const Note& n) { return n.path == path; });
+        if (const auto was = out.before.find(path); was != out.before.end()) out.after.insert_or_assign(path, was->second);
+        for (auto it = out.before.lower_bound(path + "/"); it != out.before.end() && it->first.starts_with(path + "/"); ++it) out.after.insert_or_assign(it->first, it->second);
+    }
     if (auto back = take_back(out.after, out.before, keep); !back) return std::unexpected(back.error());
     std::vector<std::string> noticed;
     for (const auto& path : now->present) {
@@ -869,7 +876,7 @@ Result<std::vector<Change>> WorkingDirectory::State::differences(const ContentId
 }
 
 std::string_view name_of(Why why) {
-    constexpr std::array<std::string_view, 4> names {"hidden", "read-only", "carried", "unplaced"};
+    constexpr std::array<std::string_view, 5> names {"hidden", "read-only", "carried", "unplaced", "unreadable"};
     return names[static_cast<std::size_t>(why)];
 }
 

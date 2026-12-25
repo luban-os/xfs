@@ -29,6 +29,9 @@ private:
     bool                 fold_ { false };                 // capitals are not told apart
 };
 
+// A path as a volume that does not tell capitals apart has it.
+std::string folded(std::string_view path);
+
 // What a directory with a history of its own records.
 struct Rules {
     std::vector<std::string> skip;      // not recorded, and not in a branch: caches, logs
@@ -44,6 +47,13 @@ struct Rules {
 module :private;
 
 namespace luban::xfs {
+
+std::string folded(std::string_view path) {
+    std::string out {path};
+    for (auto& c : out)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return out;
+}
 
 namespace {
 

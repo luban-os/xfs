@@ -13,7 +13,9 @@ struct MergedText {
     std::string text;           // where both changed the same lines, ours
     std::size_t conflicts { 0 };
 };
-MergedText merge_lines(std::string_view base, std::string_view ours, std::string_view theirs);
+// Whose lines, or whose thing, where both changed the same; what does not touch is taken from both all the same.
+enum class Prefer : std::uint8_t { neither, ours, theirs };
+MergedText merge_lines(std::string_view base, std::string_view ours, std::string_view theirs, Prefer prefer = Prefer::neither);
 
 // The lines by which `after` differs from `before`, as `diff -u` writes them after the two names: nothing
 // when they do not differ, or when one of them is no text.
@@ -44,6 +46,9 @@ struct Settled {
     std::vector<std::string> theirs;    // as `theirs` has them
     std::vector<std::string> made;      // as they are in the directory `in`: what is not there is gone
     kal_dir                  in {};
+    // For all the rest, where both changed the same: then that is no conflict. One is left all the same where the side that is
+    // preferred has something else in the place of a directory, and the other put into that what this side never saw.
+    Prefer                   prefer { Prefer::neither };
 };
 
 struct MergedTree {
@@ -168,6 +173,7 @@ bool same_thing(const Side& a, const Side& b) {
 
 struct Merging {
     History&              history;
+    Prefer                prefer;
     Listing               out;
     std::vector<Conflict> conflicts;
 
@@ -185,8 +191,8 @@ struct Merging {
         if (!o) return std::unexpected(o.error());
         if (!t) return std::unexpected(t.error());
         if (!is_text(*b) || !is_text(*o) || !is_text(*t)) return std::nullopt;
-        const auto merged = merge_lines(*b, *o, *t);
-        if (merged.conflicts) return std::nullopt;
+        const auto merged = merge_lines(*b, *o, *t, prefer);
+        if (merged.conflicts && prefer == Prefer::neither) return std::nullopt;
         const auto stored = history.put_bytes(Shelf::contents, merged.text);
         if (!stored) return std::unexpected(stored.error());
         // Newer than both, and than what was built from either.
@@ -198,8 +204,16 @@ struct Merging {
             const auto& kept = ours ? ours : theirs;
             // Only the time of the one that is left differs: nothing is lost with it.
             if (same_thing(kept, base)) return {};
+            if (prefer != Prefer::neither) {
+                if (const auto& chosen = prefer == Prefer::ours ? ours : theirs) out.emplace(path, *chosen);
+                return {};
+            }
             out.emplace(path, *kept);
             conflict(path, Clash::removed_changed, base, ours, theirs);
+            return {};
+        }
+        if (ours->kind != theirs->kind && prefer != Prefer::neither) {
+            out.emplace(path, prefer == Prefer::ours ? *ours : *theirs);
             return {};
         }
         if (ours->kind != theirs->kind) {
@@ -218,6 +232,7 @@ struct Merging {
             if (!joined) return std::unexpected(joined.error());
             result = *joined;
         }
+        if (!result && prefer != Prefer::neither) result = prefer == Prefer::ours ? *ours : *theirs;
         if (!result) {
             out.emplace(path, *ours);
             conflict(path, Clash::contents, base, ours, theirs);
@@ -245,8 +260,12 @@ struct Merging {
             }
         for (const auto& path : missing) {
             const auto at = out.find(path);
-            conflict(path, at == out.end() ? Clash::removed_changed : Clash::kinds, side(base, path), side(ours, path),
-                     side(theirs, path));
+            const auto mine = side(ours, path), other = side(theirs, path);
+            // That a directory went takes nothing with it that was put there since; nor does it matter to whoever is preferred
+            // where the directory is theirs.
+            const auto& chosen = prefer == Prefer::ours ? mine : other;
+            if (prefer == Prefer::neither || (at != out.end() && !(chosen && chosen->kind == Kind::directory)))
+                conflict(path, at == out.end() ? Clash::removed_changed : Clash::kinds, side(base, path), mine, other);
             out.insert_or_assign(path, directory_entry());
         }
     }
@@ -325,7 +344,7 @@ std::optional<Difference> difference(std::string_view before, std::string_view a
     return out;
 }
 
-MergedText merge_lines(std::string_view base, std::string_view ours, std::string_view theirs) {
+MergedText merge_lines(std::string_view base, std::string_view ours, std::string_view theirs, Prefer prefer) {
     const auto b = lines_of(base), o = lines_of(ours), t = lines_of(theirs);
     const auto in_o = match(b, o), in_t = match(b, t);
     MergedText out;
@@ -345,7 +364,7 @@ MergedText merge_lines(std::string_view base, std::string_view ours, std::string
         const auto other = part(t, ti, end ? t.size() : in_t[k]);
         if (std::ranges::equal(mine, was)) put(other);
         else if (std::ranges::equal(other, was) || std::ranges::equal(mine, other)) put(mine);
-        else put(mine), ++out.conflicts;
+        else put(prefer == Prefer::theirs ? other : mine), ++out.conflicts;
         if (end) break;
         put(part(b, k, k + 1));
         bi = k + 1, oi = in_o[k] + 1, ti = in_t[k] + 1;
@@ -367,7 +386,7 @@ Result<MergedTree> merge_trees(History& history, const ContentId& base, const Co
     std::set<std::string_view> paths;
     for (const auto* listing : {&*b, &*o, &*t})
         for (const auto& [path, _] : *listing) paths.insert(path);
-    Merging merging {history, {}, {}};
+    Merging merging {history, settled.prefer, {}, {}};
     const Deciding whose {settled};
     for (const auto view : paths) {
         const std::string path {view};

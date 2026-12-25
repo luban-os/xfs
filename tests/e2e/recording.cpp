@@ -276,3 +276,59 @@ E2E Xfs__AFileThatGoesWhileItIsReadIsNotInTheRecord{"Xfs.AFileThatGoesWhileItIsR
     expect(eq(files, std::size_t{50})) << files;
     expect(!taken.listing.contains("d3"));
 }};
+
+// Built by somebody else, or kept from whoever is here: the rest is recorded, and what is left out is said.
+E2E Xfs__WhatMayNotBeReadIsLeftOutAndSaid{"Xfs.WhatMayNotBeReadIsLeftOutAndSaid", tag{"record"}, clause{"XFS-RECORD-REPORTS"}, [] {
+    namespace stdfs = std::filesystem;
+    const Dir project = scratch("project"), kept = scratch("store");
+    auto store = must(xfs::Store::open(kept.get()));
+    auto scope = must(store.scope("p"));
+    const auto at = project.get();
+    write(at, "a", "a");
+    write(at, "out/closed", "of somebody else");
+    write(at, "shut/in", "in a directory of somebody else");
+    // The directory by the name the system has for it: the permission of a file is nothing openkal speaks of.
+    const auto top = [&] {
+        for (const auto& one : stdfs::directory_iterator{temp_dir()})
+            if (stdfs::exists(one.path() / "shut/in")) return one.path();
+        return stdfs::path{};
+    }();
+    std::error_code why;
+    const auto permit = [&](const char* name, stdfs::perms p) { stdfs::permissions(top / name, p, why); };
+    permit("out/closed", stdfs::perms::none);
+    permit("shut", stdfs::perms::none);
+    if (why || top.empty() || std::ifstream{top / "out/closed"}.good()) {
+        permit("shut", stdfs::perms::owner_all);
+        skip("a file cannot be kept from this program here");
+    }
+    const auto recorded = must(scope.record(at, "r"));
+    const auto text = recorded.notes | std::views::transform([](const auto& n) { return n.path + ": " + n.what; }) | std::ranges::to<Lines>();
+    expect(text == Lines{"out/closed: may not be read: not recorded", "shut: may not be read: not recorded"} || text == Lines{"shut: may not be read: not recorded", "out/closed: may not be read: not recorded"})
+        << (text | std::views::join_with('\n') | std::ranges::to<std::string>());
+    // A branch is made without them, and what it changes is written where they stay.
+    auto work = must(scope.derive(recorded.version, "agent"));
+    expect(there(work.directory(), "a") && !there(work.directory(), "out/closed"));
+    write(work.directory(), "a", "changed");
+    const auto next = must(work.commit("run")).version;
+    must(scope.write_back(next, at, recorded.version));
+    expect(eq(read(at, "a"), std::string{"changed"}));
+    permit("shut", stdfs::perms::owner_all);
+    permit("out/closed", stdfs::perms::owner_all);
+    expect(eq(read(at, "out/closed"), std::string{"of somebody else"}) && eq(read(at, "shut/in"), std::string{"in a directory of somebody else"}));
+
+    // What a program closes in a branch was not removed by it: it is as the version has it, and is told of.
+    const auto all = must(scope.record(at, "r")).version;
+    auto closes = must(scope.derive(all, "closes", {}, std::nullopt, xfs::Way::copy));
+    write(closes.directory(), "made", "of the program");
+    write(closes.directory(), "a", "changed again");
+    const auto in_store = [&] {
+        for (const auto& one : stdfs::recursive_directory_iterator{temp_dir(), stdfs::directory_options::skip_permission_denied})
+            if (one.path().filename() == "made") return one.path().parent_path();
+        return stdfs::path{};
+    }();
+    for (const auto* name : {"out/closed", "shut", "made"}) stdfs::permissions(in_store / name, stdfs::perms::none, why);
+    const auto done = must(closes.commit("closes"));
+    for (const auto* name : {"out/closed", "shut", "made"}) stdfs::permissions(in_store / name, stdfs::perms::owner_all, why);
+    expect(eq(done.changes.size(), 1uz) && eq(done.changes.front().path, std::string{"a"}));
+    expect(done.refused == std::vector<xfs::Refused>{{"made", xfs::Why::unreadable}, {"out/closed", xfs::Why::unreadable}, {"shut", xfs::Why::unreadable}});
+}};

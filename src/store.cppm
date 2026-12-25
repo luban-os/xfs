@@ -68,6 +68,7 @@ public:
     Result<void> keep(std::string_view name, const Version& version);
     Result<std::optional<Version>> kept(std::string_view name);
     Result<void> release(std::string_view name);
+    Result<std::vector<std::string>> keeps();    // the names versions are kept by
     // The bytes of the contents an entry names, a piece at a time.
     Result<std::unique_ptr<Source>> content(const ContentId& id);
 
@@ -90,6 +91,11 @@ public:
 
     // `filter`: what the branches of this scope are given in place of some files (luban.xfs.work).
     Result<Scope> scope(std::string_view name, const Rules& rules = {}, Filter filter = {});
+    // The scopes there is something of.
+    Result<std::vector<std::string>> scopes();
+    // All that is known of a scope that has no branch, for a directory that is gone; what it held goes with the next collect().
+    // False, and nothing has changed, where it has one.
+    Result<bool> forget(std::string_view scope);
     // Removes what no branch, kept version or working directory needs.
     Result<Collected> collect();
     Result<Usage> usage();
@@ -294,9 +300,13 @@ Result<Recorded> Scope::record(kal_dir from, std::string label) {
     const Patterns skip {rules_.skip, !volume_has(from, kal::fs::case_sensitive)};
     const Patterns carry {rules_.carry, !volume_has(from, kal::fs::case_sensitive)};
     const Patterns only {rules_.only, false, true};
+    const auto writing = "writing/" + name_;
+    if (const auto right = put_right(history, writing, from); !right) return std::unexpected(right.error());
+    const auto writings = Writings::of(history, writing);
+    if (!writings) return std::unexpected(writings.error());
     const Classify choose = [&](std::string_view path, Node node) {
         // Never read into the store, and no version says they are there.
-        if (skip.match(path) || carry.match(path)) return Take::ignore;
+        if (skip.match(path) || carry.match(path) || writings->has(path)) return Take::ignore;
         if (only.empty() || only.match(path) || (node == Node::directory && only.may_match_beneath(path)))
             return Take::record;
         return Take::ignore;
@@ -374,12 +384,12 @@ Result<Merged> Scope::merge(const Version& base, const Version& ours, const Vers
 
 Result<WrittenBack> Scope::write_back(const Version& version, kal_dir to, const Version& expected, Time time) {
     const std::shared_lock adding {place_.history->adding()};
-    return xfs::write_back(*place_.history, to, {version, expected, rules_, "before/" + name_, known(), time});
+    return xfs::write_back(*place_.history, to, {version, expected, rules_, "before/" + name_, "writing/" + name_, known(), time});
 }
 
 Result<WrittenBack> Scope::write_back(const Version& version, WorkingDirectory& into, const Version& expected,
                                       Time time) {
-    return into.write_back({version, expected, rules_, "before/" + name_, known(), time});
+    return into.write_back({version, expected, rules_, "before/" + name_, "writing/" + name_, known(), time});
 }
 
 Result<Directory> Scope::freeze(const Version& version) {
@@ -407,15 +417,21 @@ Result<std::optional<Version>> Scope::head(std::string_view branch) {
     return std::optional{std::move(*version)};
 }
 
-Result<std::vector<std::string>> Scope::branches() {
-    const auto under_ = "scopes/" + name_;
-    const auto names = place_.history->storage().names(under_);
+namespace {
+
+Result<std::vector<std::string>> names_in(Storage& storage, const std::string& under) {
+    const auto names = storage.names(under);
     if (!names) return std::unexpected(names.error());
     std::vector<std::string> out;
-    for (const auto& name : *names) out.push_back(decode_name(name.substr(under_.size() + 1)));
+    for (const auto& name : *names) out.push_back(decode_name(name.substr(under.size() + 1)));
     std::ranges::sort(out);
     return out;
 }
+
+}  // namespace
+
+Result<std::vector<std::string>> Scope::branches() { return names_in(place_.history->storage(), "scopes/" + name_); }
+Result<std::vector<std::string>> Scope::keeps() { return names_in(place_.history->storage(), "kept/" + name_); }
 
 Result<void> Scope::move(std::string_view branch, const std::optional<Version>& from, const Version& to) {
     const auto name = encoded(branch);
@@ -500,6 +516,48 @@ Result<Scope> Store::scope(std::string_view name, const Rules& rules, Filter fil
             return std::unexpected(written.error());
     }
     return scope;
+}
+
+namespace {
+
+// The scope a name of one of the roots is of, encoded.
+std::string_view scope_in(std::string_view root, std::string_view name) {
+    name.remove_prefix(root.size() + 1);
+    return name.substr(0, name.find('/'));
+}
+
+}  // namespace
+
+Result<std::vector<std::string>> Store::scopes() {
+    std::set<std::string> out;
+    for (const auto root : kRoots) {
+        const auto names = place_.history->storage().names(root);
+        if (!names) return std::unexpected(names.error());
+        for (const auto& name : *names) out.insert(decode_name(scope_in(root, name)));
+    }
+    return out | std::ranges::to<std::vector>();
+}
+
+Result<bool> Store::forget(std::string_view scope) {
+    const auto part = encoded(scope);
+    if (!part) return std::unexpected(part.error());
+    Storage& storage = place_.history->storage();
+    std::vector<std::string> going {"cache/" + *part, "rules/" + *part};
+    auto writings = storage.names("writing/" + *part);
+    if (!writings) return std::unexpected(writings.error());
+    going.append_range(std::move(*writings));
+    for (const auto root : kRoots) {
+        const auto names = storage.names(root);
+        if (!names) return std::unexpected(names.error());
+        for (const auto& name : *names) {
+            if (scope_in(root, name) != *part) continue;
+            if (root == "scopes") return false;
+            going.push_back(name);
+        }
+    }
+    for (const auto& name : going)
+        if (auto gone = storage.erase(name); !gone) return std::unexpected(gone.error());
+    return true;
 }
 
 Result<Collected> Store::collect() {
