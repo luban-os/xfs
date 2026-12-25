@@ -66,7 +66,7 @@ namespace {
 
 // What a writing keeps in the directory while it goes: new files before they are put in place, and old
 // ones it moved out of the way.
-constexpr std::string_view kStaging = ".xfs-writing-";
+constexpr std::string_view kStaging = ".xfs-writing-", kNew = "new-";
 
 // The same thing at a path, whenever it was modified.
 bool holds(const Listing& a, const Listing& b, const std::string& path) {
@@ -235,7 +235,7 @@ Result<void> apply(History& history, kal_dir to, kal_dir staging, const Plan& p,
                    const Listing& target, const Cache& read, Time time, Aside& aside, WrittenBack& out) {
     // All new contents first: a volume that is full says so before anything has changed.
     for (std::size_t i = 0; i < p.place.size(); ++i)
-        if (auto staged = stage(history, staging, std::format("new-{}", i), target.at(p.place[i]), time); !staged)
+        if (auto staged = stage(history, staging, std::format("{}{}", kNew, i), target.at(p.place[i]), time); !staged)
             return staged;
     std::map<std::string_view, std::size_t> replaced;
     for (std::size_t i = 0; i < p.remove.size(); ++i) replaced.emplace(p.remove[i], i);
@@ -268,7 +268,7 @@ Result<void> apply(History& history, kal_dir to, kal_dir staging, const Plan& p,
         if (!there) return std::unexpected(there.error());
         if (there->node != Node::absent)
             return fail(Cause::moved, p.place[i] + " appeared while the directory was being written");
-        if (auto put = rename_name(staging, std::format("new-{}", i), to, p.place[i]); !put) return put;
+        if (auto put = rename_name(staging, std::format("{}{}", kNew, i), to, p.place[i]); !put) return put;
         out.written.push_back(p.place[i]);
     }
     for (const auto& path : p.time) {
@@ -291,7 +291,8 @@ Result<bool> all_held(History& history, kal_dir to, const std::string& at) {
         if (!names) return std::unexpected(names.error());
         for (const auto& [name, info] : *names) {
             const auto path = directory + "/" + name;
-            if (directory == at && name == kLock) continue;    // it holds nothing
+            // What came and was not put in place yet is the store's, all of it or the half that was written.
+            if (directory == at && (name == kLock || (name.starts_with(kNew) && info.node != Node::directory))) continue;
             ContentId id;
             if (info.node == Node::directory) {
                 todo.push_back(path);

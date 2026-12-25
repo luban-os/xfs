@@ -476,6 +476,12 @@ E2E Xfs__AFileAWritingMovedAwayHasItsNameAgain{"Xfs.AFileAWritingMovedAwayHasIts
     const auto written = must(w.scope.write_back(next, at, before));
     expect(shape(at) == shape(work.directory()) && written.notes.empty()) << said(shape(at));
 
+    // One that was ended in the middle of a file has a part of it, which no version holds: that goes with the rest.
+    w.goes_on("z", "1 a\n");
+    write(at, ".xfs-writing-z/new-0", "the first ha");
+    static_cast<void>(w.record());
+    expect(!there(at, ".xfs-writing-z"));
+
     // What cannot be read of the list moves nothing.
     for (const auto* text : {"", "9 a\n", "x"}) {
         w.goes_on("y", text);
