@@ -432,20 +432,21 @@ Result<std::optional<Layered>> lay_layer(History& history, const Base& area, con
     if (auto made = make_directories(area, name + "/kept"); !made) return std::unexpected(made.error());
     const auto below = open_directory(area, under.name);
     if (!below) return std::unexpected(below.error());
-    std::optional<Error> wrong;
     auto handle = apart_over(below->get(), area, name);
-    if (!handle) wrong = handle.error();
-    // The directory lies on a layer of the system's own already, say.
-    if (wrong && wrong->cause == Cause::unsupported) history.layers_refused() = true;
-    if (!wrong) {
-        if (auto written = write_layer(history, trusted(handle->get()), std::move(*changes)); !written)
-            wrong = written.error();
+    if (!handle) {
+        // Where the system takes none, because the directory lies on a layer of its own already, say, none is tried
+        // again. Whatever else keeps it from making one now, all of the version can still be laid out.
+        if (handle.error().cause == Cause::unsupported) history.layers_refused() = true;
+        static_cast<void>(remove_all(area, name));
+        return std::nullopt;
     }
+    std::optional<Error> wrong;
+    if (auto written = write_layer(history, trusted(handle->get()), std::move(*changes)); !written) wrong = written.error();
     if (!wrong) {
         if (auto marked = write_text(area, name + std::string{kReady}, "", false); !marked) wrong = marked.error();
     }
     if (wrong) {
-        if (handle) *handle = Directory{};
+        *handle = Directory{};
         static_cast<void>(remove_all(area, name));
         if (wrong->cause == Cause::unsupported || not_held(*wrong)) return std::nullopt;
         return std::unexpected(std::move(*wrong));
