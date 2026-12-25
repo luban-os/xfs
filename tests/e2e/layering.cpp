@@ -5,7 +5,9 @@ import luban.xfs;
 import luban.xfs.test.support;
 import mcpplibs.mtest;
 import mcpplibs.os.fs;
+import openkal.conn;
 import openkal.process;
+import openkal.types;
 
 using namespace mcpplibs::mtest;
 using namespace support;
@@ -38,6 +40,22 @@ bool keeps_apart() {
         return w.derive(w.record(), "probe").way() == Way::apart;
     }();
     return found;
+}
+
+// The directory as a program has it that was given it, by a message here: held apart from the one it was given from, and as
+// firmly. One opened beneath it is not on every system.
+Dir given(kal_dir directory) {
+    kal_conn mine {}, theirs {};
+    expect(fatal(eq(kal_conn_pair(kal::conn::messages_with_handles.bits, &mine, &theirs), kal_ok)));
+    std::byte         byte {};
+    kal_handle        out {kal::kind::dir, directory.h}, in {};
+    const kal_message sends {sizeof(kal_message), &byte, 1, &out, 1};
+    kal_message       receives {sizeof(kal_message), &byte, 1, &in, 1};
+    kal_uintptr       sent = 0;
+    const bool        done = kal_conn_send(mine, &sends, &sent) == kal_ok && kal_conn_recv(theirs, &receives) == kal_ok && receives.count == 1;
+    kal::conn::close(mine), kal::conn::close(theirs);
+    expect(fatal(done && in.kind == kal::kind::dir));
+    return Dir {kal_dir {in.h}};
 }
 
 // `count` files in directories of ten.
@@ -239,7 +257,7 @@ E2E Xfs__ALayerServesAgainAfterTheStoreWasClosed{"Xfs.ALayerServesAgainAfterTheS
     expect(eq(read(two.directory(), "d2/f2"), std::string{"of two"}) && !there(two.directory(), "d2/f3"));
 
     // Somebody still has the directory of one branch, as a program started before a restart does: the layer is theirs.
-    Dir theirs = open(two.directory(), ".");
+    Dir theirs = given(two.directory());
     two = {};
     w.reopen();
     auto four = w.derive(second, "four");
@@ -372,7 +390,7 @@ E2E Xfs__ALayerKeepsTheFullOneItStandsOn{"Xfs.ALayerKeepsTheFullOneItStandsOn", 
     expect(laid(w).full.size() == 1 && laid(w).layers.size() == 1);
     expect(eq(held_in(two.directory()), held_in(w.project.get())));
     // A program that outlives its branch still reads through the layer: it stays.
-    Dir theirs = open(two.directory(), ".");
+    Dir theirs = given(two.directory());
     must(two.discard());
     two = {};
     static_cast<void>(must(w.store.collect()));
