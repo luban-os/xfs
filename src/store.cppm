@@ -68,6 +68,7 @@ public:
     Result<void> keep(std::string_view name, const Version& version);
     Result<std::optional<Version>> kept(std::string_view name);
     Result<void> release(std::string_view name);
+    Result<std::vector<std::string>> keeps();    // the names versions are kept by
     // The bytes of the contents an entry names, a piece at a time.
     Result<std::unique_ptr<Source>> content(const ContentId& id);
 
@@ -416,15 +417,21 @@ Result<std::optional<Version>> Scope::head(std::string_view branch) {
     return std::optional{std::move(*version)};
 }
 
-Result<std::vector<std::string>> Scope::branches() {
-    const auto under_ = "scopes/" + name_;
-    const auto names = place_.history->storage().names(under_);
+namespace {
+
+Result<std::vector<std::string>> names_in(Storage& storage, const std::string& under) {
+    const auto names = storage.names(under);
     if (!names) return std::unexpected(names.error());
     std::vector<std::string> out;
-    for (const auto& name : *names) out.push_back(decode_name(name.substr(under_.size() + 1)));
+    for (const auto& name : *names) out.push_back(decode_name(name.substr(under.size() + 1)));
     std::ranges::sort(out);
     return out;
 }
+
+}  // namespace
+
+Result<std::vector<std::string>> Scope::branches() { return names_in(place_.history->storage(), "scopes/" + name_); }
+Result<std::vector<std::string>> Scope::keeps() { return names_in(place_.history->storage(), "kept/" + name_); }
 
 Result<void> Scope::move(std::string_view branch, const std::optional<Version>& from, const Version& to) {
     const auto name = encoded(branch);

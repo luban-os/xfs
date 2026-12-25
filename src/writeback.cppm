@@ -33,8 +33,9 @@ struct WriteBack {
 // Writes into `to` what differs between `expected` and `target`; what is the same in both stays as it is
 // there, whoever changed it. Fails, and changes nothing, when a path that differs is neither as `expected`
 // has it nor as `target` does; the error names the version what is there was recorded as. A writing that
-// ended half way is finished by asking again. What such a one left in `to` goes with the next that succeeds,
-// where the history holds the contents of all of it; otherwise it stays, whole, and is noted.
+// ended half way is finished by asking again; one that failed says whether some of it is written (`in_part`).
+// What such a one left in `to` goes with the next that succeeds, where the history holds the contents of all of
+// it; otherwise it stays, whole, and is noted.
 Result<WrittenBack> write_back(History& history, kal_dir to, const WriteBack& what);
 
 // The names at the top of a directory that are those of writings. The store says which: whoever else writes there may give a
@@ -494,17 +495,22 @@ Result<WrittenBack> write_back(History& history, kal_dir to, const WriteBack& wh
         if (auto removed = remove_all(to, staging); !removed) return removed;
         return history.storage().erase(name);
     };
+    const auto in_part = [](Error error) {
+        error.in_part = true;
+        return std::unexpected(std::move(error));
+    };
     if (!done) {
         auto error = done.error();
+        error.in_part = !back || !out.written.empty() || !out.removed.empty();
         if (back) static_cast<void>(over());
         else error.what += std::format("; {}, and is in {}", back.error().what, staging);
         error.what += "; the directory as it was is the version " + out.before.id.text();
         return std::unexpected(std::move(error));
     }
-    if (auto removed = over(); !removed) return std::unexpected(removed.error());
+    if (auto removed = over(); !removed) return in_part(removed.error());
     for (const auto& left : now->present) {
         if (!cleared(history, to, left)) out.notes.push_back({left, "left by a writing that did not finish: look before removing it"});
-        else if (auto gone = history.storage().erase(std::format("{}/{}", what.writing, left.substr(kStaging.size()))); !gone) return std::unexpected(gone.error());
+        else if (auto gone = history.storage().erase(std::format("{}/{}", what.writing, left.substr(kStaging.size()))); !gone) return in_part(gone.error());
     }
     return out;
 }

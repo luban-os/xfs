@@ -24,6 +24,7 @@ std::string_view name_of(Cause cause);
 struct Error {
     Cause       cause { Cause::io };
     std::string what;    // what was being done, to what, and what would help
+    bool        in_part { false };    // some of it is done, and stays
 };
 
 template <class T>

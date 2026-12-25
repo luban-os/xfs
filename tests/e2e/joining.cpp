@@ -596,7 +596,7 @@ E2E Xfs__CollectingLeavesWhatIsNeededAndSaysWhatIsUsed{"Xfs.CollectingLeavesWhat
     expect(must(w.store.collect()).versions == xfs::Amount{});
 
     must(w.scope.keep("release", first));
-    expect(must(w.scope.kept("release")) == first && !must(w.scope.kept("another")));
+    expect(must(w.scope.kept("release")) == first && !must(w.scope.kept("another")) && must(w.scope.keeps()) == Lines{"release"});
     // A copy: a branch kept apart reads a laid out tree, which stays with it.
     auto work = must(w.scope.derive(third, "agent", {}, std::nullopt, xfs::Way::copy));
     static_cast<void>(must(w.scope.freeze(second)));
@@ -815,7 +815,7 @@ UTest Xfs__AWritingThatFailsLeavesEveryName{"Xfs.AWritingThatFailsLeavesEveryNam
     storage->allowed = 1;
     const auto full = scope.write_back(after, project.get(), before);
     expect(fatal(!full.has_value()));
-    expect(full.error().cause == xfs::Cause::no_space) << full.error().what;
+    expect(full.error().cause == xfs::Cause::no_space && !full.error().in_part) << full.error().what;
     expect(shape(project.get()) == was) << said(shape(project.get()));
 
     // Somebody writes a file after it was looked at: it stays as they wrote it, and no name is missing.
