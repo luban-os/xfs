@@ -39,6 +39,7 @@ Cache decode_cache(std::string_view bytes);            // what does not read is 
 struct Snapshot {
     Listing                  listing;
     std::vector<std::string> present;                  // the paths that were only noticed
+    std::vector<std::string> closed;                   // ... and those that are there and may not be read, which are noted as well
     std::vector<Note>        notes;
     Cache                    cache;
 };
@@ -78,8 +79,9 @@ struct Seen {
 using Scanned = std::map<std::string, Seen, std::less<>>;
 
 struct Look {
-    Scanned           found;
-    std::vector<Note> notes;
+    Scanned                  found;
+    std::vector<std::string> closed;    // directories that may not be read
+    std::vector<Note>        notes;
     bool              moved { false };    // something went while it was being looked at
 };
 
@@ -121,7 +123,7 @@ Result<Look> scan(kal_dir directory, const Classify& classify) {
         const auto names = in ? list(*in, at) : Result<Names>{std::unexpected(in.error())};
         // Gone since it was listed above, or something else by now: another pass will see.
         if (!names && !at.empty() && names.error().cause == Cause::not_allowed && !is_gone(directory, at, names.error())) {
-            out.notes.push_back({at, std::string{kUnreadable}});
+            out.closed.push_back(at);
             continue;
         }
         if (!names && (at.empty() || !is_gone(directory, at, names.error()))) return std::unexpected(names.error());
@@ -288,12 +290,26 @@ Result<bool> copy_all(History& history, kal_dir directory, const Look& look_, co
         return {};
     });
     if (!all) return std::unexpected(all.error());
+    // Where a file has no permission of its own that would say so, somebody has it open and lets nobody read: a scanner that looks at
+    // what was just written, which is done in a moment.
+    if (!volume_has(directory, kal::fs::executable))
+        for (int tries = 0; tries < 40 && std::ranges::any_of(copied, &Copied::closed); ++tries) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+            for (std::size_t i = 0; i < files.size(); ++i) {
+                if (!copied[i].closed) continue;
+                const auto& path = *files[i].first;
+                In   in {directory, std::string_view{path}.substr(0, path.contains('/') ? path.rfind('/') : 0)};
+                auto one = copy(history, in, path, files[i].second->info, prior, keep);
+                if (!one) return std::unexpected(one.error());
+                copied[i] = std::move(*one);
+            }
+        }
     bool steady = true;
     for (std::size_t i = 0; i < files.size(); ++i) {
         const auto& path = *files[i].first;
         const auto& one  = copied[i];
         steady = steady && !one.gone && !one.moved;
-        if (one.closed) out.notes.push_back({path, std::string{kUnreadable}});
+        if (one.closed) out.closed.push_back(path);
         if (one.gone || one.closed) continue;
         out.listing.emplace(path, file_entry(one.cached.content, one.cached.size, one.cached.stated_ns,
                                              one.cached.executable));
@@ -399,7 +415,9 @@ Result<Snapshot> snapshot(History& history, kal_dir directory, const Classify& c
         const auto copied = copy_all(history, directory, *first, known, effort.keep, out, newly);
         if (!copied) return std::unexpected(copied.error());
         if (effort.between) effort.between();
+        out.closed.append_range(first->closed);
         out.notes.insert(out.notes.begin(), first->notes.begin(), first->notes.end());
+        for (const auto& path : out.closed) out.notes.push_back({path, std::string{kUnreadable}});
         note_shared(first->found, out.notes);
         if (effort.passes == 1 || (effort.known && effort.known(out.listing))) return out;
         auto second = scan(directory, classify);

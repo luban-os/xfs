@@ -315,4 +315,20 @@ E2E Xfs__WhatMayNotBeReadIsLeftOutAndSaid{"Xfs.WhatMayNotBeReadIsLeftOutAndSaid"
     permit("shut", stdfs::perms::owner_all);
     permit("out/closed", stdfs::perms::owner_all);
     expect(eq(read(at, "out/closed"), std::string{"of somebody else"}) && eq(read(at, "shut/in"), std::string{"in a directory of somebody else"}));
+
+    // What a program closes in a branch was not removed by it: it is as the version has it, and is told of.
+    const auto all = must(scope.record(at, "r")).version;
+    auto closes = must(scope.derive(all, "closes", {}, std::nullopt, xfs::Way::copy));
+    write(closes.directory(), "made", "of the program");
+    write(closes.directory(), "a", "changed again");
+    const auto in_store = [&] {
+        for (const auto& one : stdfs::recursive_directory_iterator{temp_dir(), stdfs::directory_options::skip_permission_denied})
+            if (one.path().filename() == "made") return one.path().parent_path();
+        return stdfs::path{};
+    }();
+    for (const auto* name : {"out/closed", "shut", "made"}) stdfs::permissions(in_store / name, stdfs::perms::none, why);
+    const auto done = must(closes.commit("closes"));
+    for (const auto* name : {"out/closed", "shut", "made"}) stdfs::permissions(in_store / name, stdfs::perms::owner_all, why);
+    expect(eq(done.changes.size(), 1uz) && eq(done.changes.front().path, std::string{"a"}));
+    expect(done.refused == std::vector<xfs::Refused>{{"made", xfs::Why::unreadable}, {"out/closed", xfs::Why::unreadable}, {"shut", xfs::Why::unreadable}});
 }};

@@ -34,7 +34,8 @@ enum class Why : std::uint8_t {
     hidden,       // made under a name that is not shown: the real one stays
     read_only,    // changed, although it is only to be read
     carried,      // changed or made, but carried names are not recorded
-    unplaced      // made under a name this volume could not hold beside another
+    unplaced,     // made under a name this volume could not hold beside another
+    unreadable    // there, and may not be read: it counts as unchanged
 };
 std::string_view name_of(Why why);
 
@@ -703,6 +704,13 @@ Result<WorkingDirectory::State::Collected> WorkingDirectory::State::collect(bool
     std::erase_if(out.after, [&](const auto& e) {
         return view.of(e.first, e.second.kind == Kind::directory) == Standing::carried;
     });
+    // What is there and may not be read was not removed: it is as the version has it, with all beneath it, and that is said.
+    for (const auto& path : now->closed) {
+        out.refused.push_back({path, Why::unreadable});
+        std::erase_if(out.notes, [&](const Note& n) { return n.path == path; });
+        if (const auto was = out.before.find(path); was != out.before.end()) out.after.insert_or_assign(path, was->second);
+        for (auto it = out.before.lower_bound(path + "/"); it != out.before.end() && it->first.starts_with(path + "/"); ++it) out.after.insert_or_assign(it->first, it->second);
+    }
     if (auto back = take_back(out.after, out.before, keep); !back) return std::unexpected(back.error());
     std::vector<std::string> noticed;
     for (const auto& path : now->present) {
@@ -868,7 +876,7 @@ Result<std::vector<Change>> WorkingDirectory::State::differences(const ContentId
 }
 
 std::string_view name_of(Why why) {
-    constexpr std::array<std::string_view, 4> names {"hidden", "read-only", "carried", "unplaced"};
+    constexpr std::array<std::string_view, 5> names {"hidden", "read-only", "carried", "unplaced", "unreadable"};
     return names[static_cast<std::size_t>(why)];
 }
 
