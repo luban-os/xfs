@@ -466,13 +466,19 @@ Result<WrittenBack> write_back(History& history, kal_dir to, const WriteBack& wh
             if (above == target->end() || above->second.kind != Kind::directory) return moved(path.substr(0, slash));
         }
     const auto p = plan(now->listing, *expected, *target);
-    // Where capitals are not told apart a name that goes may be what another one finds.
-    std::set<std::string> going;
-    if (!volume_has(to, kal::fs::case_sensitive)) going = p.remove | std::views::transform(folded) | std::ranges::to<std::set<std::string>>();
+    // Where capitals are not told apart what a name finds may be one that goes, by its other spelling: the same file, and not only one
+    // of a name that is alike.
+    const auto goes = [&](const std::string& path, const Info& found) {
+        return std::ranges::any_of(p.remove, [&](const std::string& one) {
+            if (folded(one) != folded(path)) return false;
+            const auto there = look(to, one);
+            return there && there->node == found.node && there->identity == found.identity;
+        });
+    };
     for (const auto& path : p.place) {
         const auto there = look(to, path);
         if (!there) return std::unexpected(there.error());
-        if (there->node != Node::absent && !now->listing.contains(path) && !going.contains(folded(path)))
+        if (there->node != Node::absent && !now->listing.contains(path) && !goes(path, *there))
             return fail(Cause::not_allowed, path + " is there and no version holds it; nothing was written");
     }
     if (auto clear = nothing_else(to, p); !clear) return std::unexpected(clear.error());
