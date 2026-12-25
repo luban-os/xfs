@@ -670,3 +670,33 @@ E2E Xfs__WhatWasGivenOnceIsKnown{"Xfs.WhatWasGivenOnceIsKnown", tag{"write-back"
     write(work.directory(), ".env", "B=3\n");
     expect(eq(text_of(scope, must(work.commit("run")).version, ".env"), std::string{"B=3\n"}));
 }};
+
+// A branch in which one file changed: listing and recording it make again only the directories on the way to it.
+E2E Xfs__WhatABranchChangedCostsWhatItChanged{"Xfs.WhatABranchChangedCostsWhatItChanged", tag{"derive"},
+                                              clause{"XFS-RECORD-UNCHANGED"}, clause{"XFS-CHANGES"}, [] {
+    for (const auto way : ways()) {
+        World w;
+        for (int i = 0; i < 40; ++i) write(w.project.get(), std::format("d{}/e{}/f{:02}", i % 4, i % 2, i), "x");
+        auto scope = w.scope();
+        const auto version = must(scope.record(w.project.get(), "first")).version;
+        auto work = must(scope.derive(version, "agent", {}, std::nullopt, way));
+        auto before = w.store.work();
+        expect(must(work.changes()).changes.empty());
+        expect(must(work.commit("nothing")).changes.empty());
+        expect(eq(w.store.work().trees, before.trees));
+        write(work.directory(), "d1/e1/f01", "changed");
+        before = w.store.work();
+        const auto first = must(work.commit("one"));
+        expect(said(first.changes) == Lines{"changed d1/e1/f01"});
+        expect(eq(w.store.work().trees - before.trees, std::uint64_t{3}));
+        // And again from what was just recorded.
+        remove(work.directory(), "d2/e0");
+        write(work.directory(), "d3/e1/g", "new");
+        before = w.store.work();
+        const auto second = must(work.commit("two"));
+        expect(eq(w.store.work().trees - before.trees, std::uint64_t{4}));
+        const Dir anew = scratch("anew");
+        auto other = must(xfs::Store::open(anew.get()));
+        expect(must(must(other.scope("p")).record(work.directory(), "r")).version.tree == second.version.tree);
+    }
+}};

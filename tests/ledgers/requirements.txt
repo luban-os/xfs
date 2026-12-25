@@ -62,6 +62,11 @@ XFS-STORE-ONE-WRITER
 # is being changed
 XFS-RECORD
 
+# where nothing differs from the last record its version is the answer, by looking alone: no file is read, nothing is
+# asked of the store, no tree is made and nothing is written; where something differs, only the directories on the way
+# to it are made again. A record that another has replaced is not answered from
+XFS-RECORD-UNCHANGED
+
 # what a version does not hold as the directory does is reported
 XFS-RECORD-REPORTS
 

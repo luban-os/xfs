@@ -315,6 +315,7 @@ struct Placed {
 // is laid out can be laid again from what the store holds.
 Result<std::optional<Cached>> place_file(History& history, const Base& into, const std::string& path, const Entry& entry,
                                          bool linked) {
+    ++history.work().placed;
     if (linked) {
         const auto named = history.storage().link(entry.content, into, path, entry.modified_ns, entry.executable);
         if (!named) return std::unexpected(named.error());
@@ -583,6 +584,10 @@ struct WorkingDirectory::State {
     Directory   files;
     File        lock;
     std::mutex  guard;
+    // The names of the base and the trees of its directories, once they were wanted.
+    std::shared_ptr<const Listing> names;
+    Directories                    trees;
+    ContentId                      names_of;
 
     std::string at() const { return home(scope, branch); }
     std::string writing() const { return "writing/" + scope; }
@@ -609,7 +614,8 @@ struct WorkingDirectory::State {
 
     // What the directory holds now, with what was not shown or may not be changed as the version has it.
     struct Collected {
-        Listing              before, after;
+        std::shared_ptr<const Listing> before;
+        Listing              after;
         std::vector<Refused> refused;
         std::vector<Note>    notes;
         Cache                cache;
@@ -624,7 +630,8 @@ struct WorkingDirectory::State {
     void expect(const Listing& version, const View& view, Cache& known) const;
     Result<void> carried(const View& view, const std::vector<std::string>& present, const Cache& index,
                          std::vector<Refused>& refused);
-    Result<std::vector<Change>> differences(const ContentId& before, const Listing& after) const;
+    Result<std::shared_ptr<const Listing>> base_names();
+    Result<std::vector<Change>> differences(const ContentId& before, const Listing& after);
 };
 
 void WorkingDirectory::State::expect(const Listing& version, const View& view, Cache& known) const {
@@ -683,9 +690,10 @@ Result<WorkingDirectory::State::Collected> WorkingDirectory::State::collect(bool
     const View view {lists, !volume_has(files.get(), kal::fs::case_sensitive)};
     auto known = index();
     if (!known) return std::unexpected(known.error());
-    auto before = history.listing(base.tree);
-    if (!before) return std::unexpected(before.error());
-    if (!apart.laid.empty()) expect(*before, view, *known);
+    const auto held = base_names();
+    if (!held) return std::unexpected(held.error());
+    const Listing& before = **held;
+    if (!apart.laid.empty()) expect(before, view, *known);
     if (keep)
         if (const auto right = put_right(history, writing(), files.get()); !right) return std::unexpected(right.error());
     const auto writings = Writings::of(history, writing());
@@ -697,10 +705,12 @@ Result<WorkingDirectory::State::Collected> WorkingDirectory::State::collect(bool
         if (standing == Standing::plain || standing == Standing::read_only) return Take::record;
         return standing == Standing::carried && directory ? Take::record : Take::present;
     };
-    auto now = snapshot(history, files.get(), choose, *known, {.keep = keep, .passes = keep ? 8 : 1});
+    // A directory in which nothing differs from its base was so at one moment: a second look would tell nothing more.
+    const auto as_base = [&before](const Listing& listing) { return listing == before; };
+    auto now = snapshot(history, files.get(), choose, *known, {.keep = keep, .passes = keep ? 8 : 1, .known = as_base});
     if (!now) return std::unexpected(now.error());
 
-    Collected out {std::move(*before), std::move(now->listing), {}, std::move(now->notes), std::move(now->cache)};
+    Collected out {*held, std::move(now->listing), {}, std::move(now->notes), std::move(now->cache)};
     std::erase_if(out.after, [&](const auto& e) {
         return view.of(e.first, e.second.kind == Kind::directory) == Standing::carried;
     });
@@ -708,10 +718,10 @@ Result<WorkingDirectory::State::Collected> WorkingDirectory::State::collect(bool
     for (const auto& path : now->closed) {
         out.refused.push_back({path, Why::unreadable});
         std::erase_if(out.notes, [&](const Note& n) { return n.path == path; });
-        if (const auto was = out.before.find(path); was != out.before.end()) out.after.insert_or_assign(path, was->second);
-        for (auto it = out.before.lower_bound(path + "/"); it != out.before.end() && it->first.starts_with(path + "/"); ++it) out.after.insert_or_assign(it->first, it->second);
+        if (const auto was = before.find(path); was != before.end()) out.after.insert_or_assign(path, was->second);
+        for (auto it = before.lower_bound(path + "/"); it != before.end() && it->first.starts_with(path + "/"); ++it) out.after.insert_or_assign(it->first, it->second);
     }
-    if (auto back = take_back(out.after, out.before, keep); !back) return std::unexpected(back.error());
+    if (auto back = take_back(out.after, before, keep); !back) return std::unexpected(back.error());
     std::vector<std::string> noticed;
     for (const auto& path : now->present) {
         const auto info = look(files.get(), path);
@@ -725,20 +735,20 @@ Result<WorkingDirectory::State::Collected> WorkingDirectory::State::collect(bool
     if (auto checked = carried(view, noticed, *known, out.refused); !checked) return std::unexpected(checked.error());
 
     // What is not shown is as the version has it.
-    for (const auto& [path, entry] : out.before) {
+    for (const auto& [path, entry] : before) {
         const auto standing = view.of(path, entry.kind == Kind::directory);
         if (standing == Standing::plain || standing == Standing::read_only) continue;
         out.after.insert_or_assign(path, entry);
     }
     // So is what is only to be read, and a change of it is said.
     std::set<std::string> touched;
-    for (const auto* side : {&out.before, &out.after})
+    for (const Listing* side : {&before, static_cast<const Listing*>(&out.after)})
         for (const auto& [path, entry] : *side)
             if (view.of(path, entry.kind == Kind::directory) == Standing::read_only) touched.insert(path);
     for (const auto& path : touched) {
-        const auto was = out.before.find(path);
+        const auto was = before.find(path);
         const auto is  = out.after.find(path);
-        const bool there = was != out.before.end();
+        const bool there = was != before.end();
         if (there && is != out.after.end() && was->second == is->second) continue;
         out.refused.push_back({path, Why::read_only});
         if (there) out.after.insert_or_assign(path, was->second);
@@ -853,14 +863,29 @@ Result<void> WorkingDirectory::State::in_its_terms(WriteBack& what) {
     return history.storage().settle();
 }
 
-Result<std::vector<Change>> WorkingDirectory::State::differences(const ContentId& before, const Listing& after) const {
+Result<std::shared_ptr<const Listing>> WorkingDirectory::State::base_names() {
+    if (names && names_of == base.id) return names;
+    auto listing = place.history->listing(base.tree, &trees);
+    if (!listing) return std::unexpected(listing.error());
+    names    = std::make_shared<const Listing>(std::move(*listing));
+    names_of = base.id;
+    return names;
+}
+
+Result<std::vector<Change>> WorkingDirectory::State::differences(const ContentId& before, const Listing& after) {
     History& history = *place.history;
+    const auto held = base_names();
+    if (!held) return std::unexpected(held.error());
+    const auto changed = differing(**held, after);
+    if (changed.empty() && before == base.tree) return std::vector<Change>{};
     std::map<ContentId, std::shared_ptr<const Tree>> made;
-    const auto root = trees_of(after, [&made](const Tree& tree) -> Result<ContentId> {
-        const auto id = tree.id();
-        made.try_emplace(id, std::make_shared<const Tree>(tree));
-        return id;
-    });
+    Directories anew = trees;
+    const auto root = changed.empty() ? Result<ContentId>{base.tree}
+                                      : trees_anew(after, anew, changed, [&made](const Tree& tree) -> Result<ContentId> {
+                                            const auto id = tree.id();
+                                            made.try_emplace(id, std::make_shared<const Tree>(tree));
+                                            return id;
+                                        });
     if (!root) return std::unexpected(root.error());
     std::optional<Error> failed;
     const TreeSource source = [&](const ContentId& id) -> std::shared_ptr<const Tree> {
@@ -1222,7 +1247,13 @@ Result<Committed> WorkingDirectory::commit(std::string label) {
     if (!changes) return std::unexpected(changes.error());
     Committed out {state_->base, std::move(*changes), std::move(collected->refused), std::move(collected->notes)};
     if (!out.changes.empty()) {
-        const auto tree = history.put_listing(collected->after);
+        // Only the directories on the way to what changed: `differences` has had the names of the base read.
+        Directories anew = state_->trees;
+        const auto tree = trees_anew(collected->after, anew, differing(*collected->before, collected->after),
+                                     [&history](const Tree& made) {
+                                         ++history.work().trees;
+                                         return history.put_tree(made);
+                                     });
         if (!tree) return std::unexpected(tree.error());
         auto version = history.put_version(*tree, {state_->base.id}, std::move(label));
         if (!version) return std::unexpected(version.error());
@@ -1230,7 +1261,10 @@ Result<Committed> WorkingDirectory::commit(std::string label) {
         if (auto settled = history.storage().settle(); !settled) return std::unexpected(settled.error());
         if (auto saved = state_->save(version->id); !saved) return std::unexpected(saved.error());
         if (auto moved = history.move(ref, state_->base.id, version->id); !moved) return std::unexpected(moved.error());
-        state_->base = *version;
+        state_->base     = *version;
+        state_->names    = std::make_shared<const Listing>(std::move(collected->after));
+        state_->trees    = std::move(anew);
+        state_->names_of = version->id;
         out.version  = std::move(*version);
         if (auto saved = state_->save(); !saved) return std::unexpected(saved.error());
     }

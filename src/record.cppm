@@ -1,6 +1,7 @@
 // luban.xfs.record: what a directory holds, taken while others may be writing into it: it is looked
 // through, what differs from the last time is copied, and it is looked through again, until two looks
-// agree. Contents are told by size, times and identity; only what differs in those is read.
+// agree. Contents are told by size, times and identity; only what differs in those is read. Where the
+// look is what was remembered of the directory, that is the answer and nothing else is done.
 export module luban.xfs.record;
 
 import std;
@@ -18,6 +19,7 @@ struct Note {
 
 // What becomes of a path: recorded, only noticed to be there (and not looked into), or nothing.
 enum class Take : std::uint8_t { record, present, ignore };
+// Asked from several threads at once.
 using Classify = std::function<Take(std::string_view path, Node node)>;
 Classify everything();
 
@@ -36,7 +38,16 @@ using Cache = std::map<std::string, Cached, std::less<>>;
 std::string encode_cache(const Cache& cache);
 Cache decode_cache(std::string_view bytes);            // what does not read is left out: it is only a saving
 
+// What is remembered of a directory as it was recorded: enough to tell that it still is so.
+struct Known {
+    std::size_t                    entries { 0 };    // how many names the record holds
+    std::shared_ptr<const Listing> names;            // of them the directories and links, at least
+    Cache                          cache;            // its files, those told by what was noted of them
+};
+
 struct Snapshot {
+    // Nothing differs from Effort::before: of what follows only the notes are filled.
+    bool                     unchanged { false };
     Listing                  listing;
     std::vector<std::string> present;                  // the paths that were only noticed
     std::vector<std::string> closed;                   // ... and those that are there and may not be read, which are noted as well
@@ -52,6 +63,9 @@ struct Effort {
     // Whether the directory is known to have been so at one moment, as it was when it was last recorded:
     // then it is not looked at again.
     std::function<bool(const Listing&)> known {};
+    // Where the directory is as this says, nothing is read, asked of the store or made. A file noted only by its
+    // size and times is in there only where they tell it (`recent`); one that is not is looked at as ever.
+    const Known* before { nullptr };
     std::function<void()> between {};    // called after the first copy of each pass (tests)
 };
 
@@ -71,12 +85,15 @@ namespace {
 
 constexpr std::string_view kUnreadable = "may not be read: not recorded";
 
+// How many threads look through the directories of one directory.
+constexpr std::size_t kLookers = 16;
+
 struct Seen {
     Info        info;
     std::string target;           // of a link
     bool        aside { false };
 };
-using Scanned = std::map<std::string, Seen, std::less<>>;
+using Scanned = std::vector<std::pair<std::string, Seen>>;    // in the order of the paths, once the look is done
 
 struct Look {
     Scanned                  found;
@@ -109,35 +126,94 @@ Result<void> look_at(Look& look_, const Directory& in, const std::string& name, 
         seen.target = std::move(*target);
     }
     if (take == Take::record && info.node == Node::directory) below.push_back(path);
-    look_.found.emplace(std::move(path), std::move(seen));
+    look_.found.emplace_back(std::move(path), std::move(seen));
     return {};
 }
 
-Result<Look> scan(kal_dir directory, const Classify& classify) {
-    Look out;
-    std::vector<std::string> todo {""};
-    while (!todo.empty()) {
-        const auto at = std::move(todo.back());
-        todo.pop_back();
-        const auto in    = open_directory(directory, at);
-        const auto names = in ? list(*in, at) : Result<Names>{std::unexpected(in.error())};
-        // Gone since it was listed above, or something else by now: another pass will see.
-        if (!names && !at.empty() && names.error().cause == Cause::not_allowed && !is_gone(directory, at, names.error())) {
-            out.closed.push_back(at);
-            continue;
-        }
-        if (!names && (at.empty() || !is_gone(directory, at, names.error()))) return std::unexpected(names.error());
-        if (!names) {
-            out.moved = true;
-            continue;
-        }
-        for (const auto& [name, info] : *names) {
-            const auto path = at.empty() ? name : at + "/" + name;
-            const auto seen = look_at(out, *in, name, path, info, classify, todo);
-            if (!seen && !is_gone(directory, path, seen.error())) return std::unexpected(seen.error());
-            if (!seen) out.moved = true;
+// The names of one directory of a look; the directories in it are to be looked through in their turn.
+Result<void> look_into(kal_dir directory, const std::string& at, const Classify& classify, Look& out,
+                       std::vector<std::string>& below) {
+    const auto in    = open_directory(directory, at);
+    const auto names = in ? list(*in, at) : Result<Names>{std::unexpected(in.error())};
+    // Gone since it was listed above, or something else by now: another pass will see.
+    if (!names && !at.empty() && names.error().cause == Cause::not_allowed && !is_gone(directory, at, names.error())) {
+        out.closed.push_back(at);
+        return {};
+    }
+    if (!names && (at.empty() || !is_gone(directory, at, names.error()))) return std::unexpected(names.error());
+    if (!names) {
+        out.moved = true;
+        return {};
+    }
+    for (const auto& [name, info] : *names) {
+        const auto path = at.empty() ? name : at + "/" + name;
+        const auto seen = look_at(out, *in, name, path, info, classify, below);
+        if (!seen && !is_gone(directory, path, seen.error())) return std::unexpected(seen.error());
+        if (!seen) out.moved = true;
+    }
+    return {};
+}
+
+// The directories still to be looked through, taken by several threads; what one finds beneath is taken by any.
+class Looking {
+public:
+    Looking(kal_dir directory, const Classify& classify, std::vector<std::string> todo)
+        : directory_(directory), classify_(classify), todo_(std::move(todo)) {}
+
+    void work(Look& into) {
+        std::unique_lock held {guard_};
+        while (true) {
+            more_.wait(held, [this] { return !todo_.empty() || busy_ == 0 || failed_; });
+            if (failed_ || todo_.empty()) return;
+            const auto at = std::move(todo_.back());
+            todo_.pop_back();
+            ++busy_;
+            held.unlock();
+            std::vector<std::string> below;
+            auto done = look_into(directory_, at, classify_, into, below);
+            held.lock();
+            --busy_;
+            if (!done && !failed_) failed_ = std::move(done.error());
+            const bool news = !below.empty() || failed_ || (busy_ == 0 && todo_.empty());
+            todo_.append_range(std::move(below));
+            if (news) more_.notify_all();
         }
     }
+    const std::optional<Error>& failed() const { return failed_; }
+
+private:
+    kal_dir                  directory_;
+    const Classify&          classify_;
+    std::mutex               guard_;
+    std::condition_variable  more_;
+    std::vector<std::string> todo_;
+    std::size_t              busy_ { 0 };
+    std::optional<Error>     failed_;
+};
+
+Result<Look> scan(kal_dir directory, const Classify& classify) {
+    Look out;
+    std::vector<std::string> below;
+    if (auto top = look_into(directory, "", classify, out, below); !top) return std::unexpected(top.error());
+    if (!below.empty()) {
+        Looking looking {directory, classify, std::move(below)};
+        std::vector<Look> parts(kLookers);
+        {
+            std::vector<std::jthread> others;
+            for (std::size_t i = 1; i < parts.size(); ++i) others.emplace_back([&looking, &part = parts[i]] { looking.work(part); });
+            looking.work(parts[0]);
+        }
+        if (looking.failed()) return std::unexpected(*looking.failed());
+        for (auto& part : parts) {
+            std::ranges::move(part.found, std::back_inserter(out.found));
+            std::ranges::move(part.closed, std::back_inserter(out.closed));
+            std::ranges::move(part.notes, std::back_inserter(out.notes));
+            out.moved = out.moved || part.moved;
+        }
+    }
+    std::ranges::sort(out.found, {}, &Scanned::value_type::first);
+    std::ranges::sort(out.closed);
+    std::ranges::sort(out.notes, {}, &Note::path);
     return out;
 }
 
@@ -193,6 +269,7 @@ private:
 Result<Stored> take(History& history, In& in, const std::string& path, const Info& info, bool keep) {
     auto file = in.file(path);
     if (!file) return std::unexpected(file.error());
+    ++history.work().read;
     if (keep) return history.storage().put(Shelf::contents, *file, {info.modified_ns, info.executable});
     ContentHash hash;
     std::vector<std::byte> piece(1 << 17);
@@ -212,15 +289,22 @@ struct Copied {
     bool   recent { false };    // too new to be trusted by its time alone
 };
 
+// What a file is by what was noted of it, where that still tells and the store holds it: without reading it.
+Result<std::optional<Cached>> noted(History& history, const std::string& path, const Info& info, const Cache& prior,
+                                    bool keep) {
+    const auto known = prior.find(path);
+    if (known == prior.end() || !unchanged(known->second, info)) return std::nullopt;
+    if (!keep) return std::optional{known->second};
+    ++history.work().asked;
+    const auto there = history.storage().size(Shelf::contents, known->second.content);
+    if (!there) return std::unexpected(there.error());
+    if (*there && **there == known->second.size) return std::optional{known->second};
+    return std::nullopt;
+}
+
 Result<Copied> copy(History& history, In& in, const std::string& path, const Info& info,
                     const Cache& prior, bool keep) {
     const auto known = prior.find(path);
-    if (known != prior.end() && unchanged(known->second, info)) {
-        if (!keep) return Copied{known->second};
-        const auto there = history.storage().size(Shelf::contents, known->second.content);
-        if (!there) return std::unexpected(there.error());
-        if (*there && **there == known->second.size) return Copied{known->second};
-    }
     const auto now = now_ns();
     const bool newly = recent(info.modified_ns, now) || (info.changed_ns != 0 && recent(info.changed_ns, now));
     const bool right = info.records_run ? info.executable : known != prior.end() && known->second.executable;
@@ -266,23 +350,21 @@ std::vector<Batch> in_batches(const std::ranges::random_access_range auto& paths
 Result<bool> copy_all(History& history, kal_dir directory, const Look& look_, const Cache& prior, bool keep,
                       Snapshot& out, std::vector<std::string>& newly) {
     std::vector<std::pair<const std::string*, const Seen*>> files;
-    for (const auto& [path, seen] : look_.found) {
-        if (seen.aside) out.present.push_back(path);
-        else if (seen.info.node == Node::file) files.emplace_back(&path, &seen);
-        else if (seen.info.node == Node::directory) out.listing.emplace(path, directory_entry());
-        else {
-            if (keep) {
-                if (auto kept = history.put_bytes(Shelf::contents, seen.target); !kept)
-                    return std::unexpected(kept.error());
-            }
-            out.listing.emplace(path, link_entry(seen.target));
-        }
+    for (const auto& [path, seen] : look_.found)
+        if (!seen.aside && seen.info.node == Node::file) files.emplace_back(&path, &seen);
+    // What was noted and still holds needs no thread; the others are read by several.
+    std::vector<Copied>      copied(files.size());
+    std::vector<std::size_t> unread;
+    for (std::size_t i = 0; i < files.size(); ++i) {
+        const auto was = noted(history, *files[i].first, files[i].second->info, prior, keep);
+        if (!was) return std::unexpected(was.error());
+        if (*was) copied[i] = {**was};
+        else unread.push_back(i);
     }
-    std::vector<Copied> copied(files.size());
-    const auto batches = in_batches(files | std::views::transform([](const auto& f) -> const std::string& { return *f.first; }));
+    const auto batches = in_batches(unread | std::views::transform([&](std::size_t i) -> const std::string& { return *files[i].first; }));
     const auto all = in_parallel(batches.size(), [&](std::size_t n) -> Result<void> {
         In in {directory, batches[n].directory};
-        for (const auto i : batches[n].files) {
+        for (const auto i : batches[n].files | std::views::transform([&](std::size_t of) { return unread[of]; })) {
             auto one = copy(history, in, *files[i].first, files[i].second->info, prior, keep);
             if (!one) return std::unexpected(one.error());
             copied[i] = std::move(*one);
@@ -304,17 +386,31 @@ Result<bool> copy_all(History& history, kal_dir directory, const Look& look_, co
                 copied[i] = std::move(*one);
             }
         }
-    bool steady = true;
-    for (std::size_t i = 0; i < files.size(); ++i) {
-        const auto& path = *files[i].first;
-        const auto& one  = copied[i];
-        steady = steady && !one.gone && !one.moved;
-        if (one.closed) out.closed.push_back(path);
-        if (one.gone || one.closed) continue;
-        out.listing.emplace(path, file_entry(one.cached.content, one.cached.size, one.cached.stated_ns,
-                                             one.cached.executable));
-        if (one.recent) newly.push_back(path);
-        else out.cache.emplace(path, one.cached);
+    // In the order of the paths, so that each is added after the last.
+    bool        steady = true;
+    std::size_t next   = 0;
+    for (const auto& [path, seen] : look_.found) {
+        if (seen.aside) {
+            out.present.push_back(path);
+        } else if (seen.info.node == Node::directory) {
+            out.listing.emplace_hint(out.listing.end(), path, directory_entry());
+        } else if (seen.info.node != Node::file) {
+            if (keep) {
+                if (auto kept = history.put_bytes(Shelf::contents, seen.target); !kept)
+                    return std::unexpected(kept.error());
+            }
+            out.listing.emplace_hint(out.listing.end(), path, link_entry(seen.target));
+        } else {
+            const auto& one = copied[next++];
+            steady = steady && !one.gone && !one.moved;
+            if (one.closed) out.closed.push_back(path);
+            if (one.gone || one.closed) continue;
+            out.listing.emplace_hint(out.listing.end(), path,
+                                     file_entry(one.cached.content, one.cached.size, one.cached.stated_ns,
+                                                one.cached.executable));
+            if (one.recent) newly.push_back(path);
+            else out.cache.emplace_hint(out.cache.end(), path, one.cached);
+        }
     }
     return steady;
 }
@@ -327,7 +423,8 @@ Result<bool> still(History& history, kal_dir directory, const Look& look_, const
     const auto all = in_parallel(batches.size(), [&](std::size_t n) -> Result<void> {
         In in {directory, batches[n].directory};
         for (const auto& path : batches[n].files | std::views::transform([&](std::size_t i) -> const std::string& { return newly[i]; })) {
-            const auto again = take(history, in, path, look_.found.at(path).info, false);
+            const auto& seen = std::ranges::lower_bound(look_.found, path, {}, &Scanned::value_type::first)->second;
+            const auto again = take(history, in, path, seen.info, false);
             if (!again && !in.gone(path, again.error())) return std::unexpected(again.error());
             if (!again || again->id != listing.at(path).content) steady = false;
         }
@@ -338,20 +435,56 @@ Result<bool> still(History& history, kal_dir directory, const Look& look_, const
 }
 
 void note_shared(const Scanned& found, std::vector<Note>& notes) {
-    std::map<std::array<std::uint64_t, 2>, std::string_view> first;
-    std::optional<Note> one;    // for all of them: a directory of built files has thousands
-    std::size_t         more = 0;
-    for (const auto& [path, seen] : found) {
-        if (seen.aside || seen.info.node != Node::file || !seen.info.identified) continue;
-        const auto [at, added] = first.try_emplace(seen.info.identity, path);
-        if (added) continue;
-        if (one) ++more;
-        else one = Note{path, std::format("another name of {}", at->second)};
+    std::vector<std::pair<std::array<std::uint64_t, 2>, std::size_t>> files;
+    files.reserve(found.size());
+    for (std::size_t i = 0; i < found.size(); ++i) {
+        const auto& seen = found[i].second;
+        if (!seen.aside && seen.info.node == Node::file && seen.info.identified) files.emplace_back(seen.info.identity, i);
     }
-    if (!one) return;
-    if (more) one->what += std::format(", and {} more like it", more);
-    one->what += ": that they are one file is not recorded";
-    notes.push_back(std::move(*one));
+    std::ranges::sort(files);
+    // For all of them one note, of the first path that names a file named before: a directory of built files has thousands.
+    std::size_t at = found.size(), of = 0, others = 0, first = 0;
+    for (std::size_t i = 1; i < files.size(); ++i) {
+        if (files[i].first != files[first].first) {
+            first = i;
+            continue;
+        }
+        ++others;
+        if (files[i].second < at) at = files[i].second, of = files[first].second;
+    }
+    if (others == 0) return;
+    Note one {found[at].first, std::format("another name of {}", found[of].first)};
+    if (others > 1) one.what += std::format(", and {} more like it", others - 1);
+    one.what += ": that they are one file is not recorded";
+    notes.push_back(std::move(one));
+}
+
+// What a look says beyond the names: what is not recorded, and why.
+void notes_of(const Look& look_, std::span<const std::string> closed, std::vector<Note>& notes) {
+    notes.insert(notes.begin(), look_.notes.begin(), look_.notes.end());
+    for (const auto& path : closed) notes.push_back({path, std::string{kUnreadable}});
+    note_shared(look_.found, notes);
+}
+
+// Whether a look found the names that were remembered, each as it was, and no other.
+bool as_remembered(const Look& look_, const Known& before) {
+    if (look_.moved || !before.names) return false;
+    std::size_t names = 0;
+    for (const auto& [path, seen] : look_.found) {
+        if (seen.aside) continue;
+        ++names;
+        if (seen.info.node == Node::file) {
+            const auto was = before.cache.find(path);
+            if (was == before.cache.end() || !unchanged(was->second, seen.info)) return false;
+            continue;
+        }
+        const auto was = before.names->find(path);
+        if (was == before.names->end()) return false;
+        if (seen.info.node == Node::directory ? was->second.kind != Kind::directory
+                                              : was->second != link_entry(seen.target))
+            return false;
+    }
+    return names == before.entries;
 }
 
 }  // namespace
@@ -408,6 +541,12 @@ Result<Snapshot> snapshot(History& history, kal_dir directory, const Classify& c
                           const Effort& effort) {
     auto first = scan(directory, classify);
     if (!first) return std::unexpected(first.error());
+    if (effort.before && as_remembered(*first, *effort.before)) {
+        Snapshot out;
+        out.unchanged = true;
+        notes_of(*first, first->closed, out.notes);
+        return out;
+    }
     Cache known = prior;
     for (int pass = 0; pass < effort.passes; ++pass) {
         Snapshot out;
@@ -416,9 +555,7 @@ Result<Snapshot> snapshot(History& history, kal_dir directory, const Classify& c
         if (!copied) return std::unexpected(copied.error());
         if (effort.between) effort.between();
         out.closed.append_range(first->closed);
-        out.notes.insert(out.notes.begin(), first->notes.begin(), first->notes.end());
-        for (const auto& path : out.closed) out.notes.push_back({path, std::string{kUnreadable}});
-        note_shared(first->found, out.notes);
+        notes_of(*first, out.closed, out.notes);
         if (effort.passes == 1 || (effort.known && effort.known(out.listing))) return out;
         auto second = scan(directory, classify);
         if (!second) return std::unexpected(second.error());

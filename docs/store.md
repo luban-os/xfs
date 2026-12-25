@@ -14,7 +14,7 @@
 | `recorded/<scope>` | the version of the last record |
 | `before/<scope>` | what a directory held before a version was written into it |
 | `kept/<scope>/<name>` | a version kept by name |
-| `cache/<scope>` | what files looked like when last read. It only saves reading, and may be removed |
+| `cache/<scope>` | the last record of a directory as it was looked at. It only saves work, and may be removed |
 | `rules/<scope>` | how many of the last versions of a chain are kept; absent: all |
 | `work/<scope>/<branch>/` | a working directory and its state |
 | `frozen/<tree>/`, `frozen/<tree>-<part>/` | a version laid out to be read, all of it or what a branch is shown |
@@ -58,6 +58,21 @@ Contents, then trees, then the version, and the name that holds it last. What an
 before anything names it: a pack or a larger object is flushed, then a name is written and flushed. A name
 moves only from the value its writer states. What is added holds off collecting until it is named. An end at
 any step leaves every name at a whole version; what nothing names is removed by collecting.
+
+`cache/<scope>` is
+
+```
+luban-xfs-record 1
+version <version>                  the record it is of; it is used whole only where that is still the last
+entries <n>                        how many names the version holds
+d <length> <path>                  a directory
+l <target> <size> <length> <path>  a link
+files
+<one line for each file whose size and times tell it, as in a working directory's index>
+```
+
+It is written when the record or what it notes of a file changes, and removed when something the store holds is found
+damaged, so that the next record reads every file again.
 
 `cache/` and `index` are not flushed: they only save reading. A file is taken for unchanged when its size,
 its time of modification, its identity and, where the volume tells it, the volume's own time of its last

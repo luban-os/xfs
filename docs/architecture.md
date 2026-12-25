@@ -68,10 +68,17 @@ openkal
 
 A file that whoever records may not read is left out of the version, and noted.
 
-How a change is noticed: `snapshot` (`record.cppm`) lists every directory and reads only the files whose size, times,
-identity or right to execute differ from what was noted when they were last read (`Cache`). A file modified within
-the last moments is read again (`recent`, `still`). `record` and `commit` look again until two looks agree, at most 8
-times, then fail with `Cause::changing`. `changes()`, and `record` of a directory as it last was, look once.
+How a change is noticed: `snapshot` (`record.cppm`) lists every directory, on several threads, and reads only the files
+whose size, times, identity or right to execute differ from what was noted when they were last read (`Cache`). A file
+modified within the last moments is noted nowhere and read again (`recent`, `still`). `record` and `commit` look again
+until two looks agree, at most 8 times, then fail with `Cause::changing`. `changes()`, and `record` or `commit` of a
+directory as it last was, look once.
+
+What a change costs: a `record` that finds what the last one recorded (`Known`) returns its version; no file is read,
+nothing is asked of the store about contents, no tree is made and nothing is written. Where something differs, only the
+directories on the way to it are made into trees again (`trees_anew`), in `record` and in `commit`. An open `Store`
+keeps the last record of each scope in memory, and uses it only while the store still names that version as the last
+and nothing it holds has turned out damaged. `Store::work()` counts what was done.
 
 How a branch is made (`WorkingDirectory::derive`): a version of at most `kCopiedFiles` files and `kCopiedBytes`
 bytes is copied into `files/`. A larger one is laid out once under `frozen/` (`lay_frozen`), and `kal_fs_dir_apart`
