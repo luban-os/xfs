@@ -100,6 +100,9 @@ public:
     // For a tree and what of it was asked for, the name it was laid out under: so that nothing of it has to
     // be read to find it again. Under laying_out().
     std::map<std::string, std::string>& laid_as() { return laid_as_; }
+    // The layers held open, the last used first: while one is held no other program can open it. Under laying_out().
+    std::list<std::pair<std::string, std::shared_ptr<const Directory>>>& layers() { return layers_; }
+    bool& layers_refused() { return layers_refused_; }    // the system takes no layer here; under laying_out()
 
 private:
     std::shared_ptr<Storage>                         storage_;
@@ -110,6 +113,8 @@ private:
     std::mutex                                       laying_out_;
     std::set<std::string>                            laid_;
     std::map<std::string, std::string>               laid_as_;
+    std::list<std::pair<std::string, std::shared_ptr<const Directory>>> layers_;
+    bool                                             layers_refused_ { false };
     Counted                                          work_;
     std::atomic<std::uint64_t>                       doubts_ { 0 };
 };

@@ -30,7 +30,7 @@ history and are imported by their names.
 ```
 store
 work, merge, disk
-writeback, pack
+laid, writeback, pack
 record
 history, compare
 storage, tree, rules
@@ -42,7 +42,8 @@ openkal
 | Part (`luban.xfs.*`, in `src/`) | What it answers | Uses |
 |---|---|---|
 | `store` | what a caller opens and asks: `Store`, `Scope`, `collect` | work, merge, writeback, disk |
-| `work` | a branch being worked on: derive, commit, discard; `freeze` | writeback, record, compare, rules |
+| `work` | a branch being worked on: derive, commit, discard; `freeze` | laid, writeback, record, compare, rules |
+| `laid` | a version laid out to be read: all of it, or one layer over the last full one | record, history, compare |
 | `merge`, `writeback` | two versions made one; a version written into a directory | record, history, rules |
 | `record` | what a directory holds now (`snapshot`) | history |
 | `history`, `compare`, `rules` | versions and names that move; what differs; which paths count | storage, tree |
@@ -81,9 +82,18 @@ keeps the last record of each scope in memory, and uses it only while the store 
 and nothing it holds has turned out damaged. `Store::work()` counts what was done.
 
 How a branch is made (`WorkingDirectory::derive`): a version of at most `kCopiedFiles` files and `kCopiedBytes`
-bytes is copied into `files/`. A larger one is laid out once under `frozen/` (`lay_frozen`), and `kal_fs_dir_apart`
-gives a directory over it whose changes stay in `kept/`; where that is not offered, it is copied. A caller may ask
-for either `Way`.
+bytes is copied into `files/`. A larger one is laid out under `frozen/` to be read, and `kal_fs_dir_apart` gives a
+directory over that whose changes stay in `kept/`; where that is not offered, it is copied. A caller may ask for
+either `Way`.
+
+How a version is laid out (`lay_shown`, `laid.cppm`): the first time all of it. A later one, where at most
+`kLayerNames` (2,000) names and at most a tenth of all differ from the last one of the scope that was laid out in full,
+is one layer over that: a directory of its own made with the same `kal_fs_dir_apart`, into which only what differs is
+written. A layer stands on a full one, never on a layer, because Linux's overlay stacks two at most and the branch
+itself is the second. Where the system takes no layer (the store lies on an overlay, say), the version is laid out in
+full. A layer says by a mark that it is whole, and one without is not read. The store holds the last layers it used
+open; a program that still reads through one, started before the store was opened, keeps it to itself, and a branch
+that needs the same is given another of the same contents.
 
 ## Decisions
 
@@ -91,6 +101,7 @@ for either `Way`.
 |---|---|---|
 | Compare a directory with its version | it holds however the directory was made and whatever wrote it | hooks |
 | Copy a small version even where apart is offered | in a copy no rename fails, `git mv` neither | always apart |
+| A layer over the last full version | laying out costs what changed, and a branch over it is as any other | layers on layers |
 | Contents, trees, version, then the name | an end at any step leaves every name at a whole version | repair |
 | A conflict is a value beside a whole tree | every side can still be had | markers in files |
 | The caller gives other contents for files (`Filter`) | the originals are nowhere the branch reaches | hiding reads |
@@ -109,6 +120,8 @@ The CI gate (`mtest gate`) fails when a requirement of `tests/ledgers/requiremen
 | An end at any step leaves every name at a whole version | `XFS-STORE-ORDER`, `tests/e2e/storing.cpp` |
 | Only what is as expected is written over, and it can be had again | `XFS-WRITE-BACK`, `tests/e2e/joining.cpp` |
 | An end at any point of a writing leaves every file its name | `XFS-WRITE-BACK-ENDED`, `tests/e2e/joining.cpp` |
+| A layer holds what a full one would | `XFS-LAYER`, `XFS-LAYER-HELD`, `tests/e2e/layering.cpp` |
+| A program works in a branch over a layer | `XFS-LAYER-PROGRAM`, `tests/e2e/layering.cpp` |
 | A link put in the way leads nowhere outside | `XFS-NO-WAY-OUT`, `tests/e2e/leading.cpp` |
 | Collecting removes nothing that is needed | `XFS-COLLECT`, `tests/e2e/joining.cpp` |
 | Layers, dependencies, no platform code | `tools/lint.py` |
@@ -120,5 +133,7 @@ The CI gate (`mtest gate`) fails when a requirement of `tests/ledgers/requiremen
 - `write_back` is not atomic over files (ask again to finish one). A store takes one writer and needs file locks.
 - What is not flushed, and the two things done by name alone, where a link can slip in: [store.md](store.md).
 - Kept apart: an overlay on Linux (some volumes), a clone on macOS (APFS); Windows copies every branch.
+- A program started with a branch kept apart as its directory cannot ask for that directory's path on Linux
+  (`getcwd` fails): the handle has no name there.
 - On Windows the volume records no right to execute: a file keeps the one xfs last knew.
 - A branch leaves out, and reports (`unplaced`), names a volume cannot hold, such as two differing only in capitals.

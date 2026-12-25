@@ -41,6 +41,18 @@ XFS-CHANGE-TIME
 # alone is recorded; nothing carried reaches the store; a list may take out names of what it takes in
 XFS-RECORD-RULES
 
+# where changes are kept apart, a version that differs little from the last one laid out in full is one layer over it,
+# which costs what differs; a layer stands on a full one only, and what it holds is what a full one would hold
+XFS-LAYER
+
+# a program that is started in a branch over a layer reads, writes, removes, replaces a directory and gives and takes
+# the right to execute as in any directory
+XFS-LAYER-PROGRAM
+
+# a layer that is not whole is never read; one that somebody else still reads through is replaced for who asks, without
+# an error; what a layer stands on is collected only after it
+XFS-LAYER-HELD
+
 # a name is any bytes a volume takes, and a directory any depth
 XFS-NAMES
 

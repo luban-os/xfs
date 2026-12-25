@@ -296,28 +296,6 @@ Result<Amount> sweep(Storage& storage, Shelf shelf, const std::set<ContentId>& k
     return gone;
 }
 
-// Laid out trees are made again when asked for, and their second names hold contents. Those a branch
-// reads stay as they are.
-Result<void> clear_laid(const Place& place) {
-    const Base area = place.at();
-    const auto there = look(area, "frozen");
-    if (!there) return std::unexpected(there.error());
-    if (there->node != Node::directory) return {};
-    const auto laid = working_laid(place);
-    if (!laid) return std::unexpected(laid.error());
-    const auto read = *laid | std::views::transform(&Laid::name) | std::ranges::to<std::set<std::string>>();
-    const std::lock_guard one {place.history->laying_out()};
-    const auto names = list(area, "frozen");
-    if (!names) return std::unexpected(names.error());
-    for (const auto& [name, _] : *names) {
-        const auto at = "frozen/" + name;
-        if (read.contains(at)) continue;
-        if (auto removed = remove_all(area, at); !removed) return removed;
-        place.history->laid().erase(at);
-    }
-    return {};
-}
-
 Result<Amount> held(Storage& storage, Shelf shelf) {
     const auto all = storage.list(shelf);
     if (!all) return std::unexpected(all.error());
@@ -545,7 +523,7 @@ Result<WrittenBack> Scope::write_back(const Version& version, WorkingDirectory& 
 
 Result<Directory> Scope::freeze(const Version& version) {
     const std::shared_lock adding {place_.history->adding()};
-    return xfs::freeze(place_, version, filter_);
+    return xfs::freeze(place_, name_, version, filter_);
 }
 
 Result<Version> Scope::version(const ContentId& id) { return place_.history->version(id); }
@@ -696,9 +674,11 @@ Result<bool> Store::forget(std::string_view scope) {
     if (!part) return std::unexpected(part.error());
     Storage& storage = place_.history->storage();
     std::vector<std::string> going {"cache/" + *part, "rules/" + *part};
-    auto writings = storage.names("writing/" + *part);
-    if (!writings) return std::unexpected(writings.error());
-    going.append_range(std::move(*writings));
+    for (const auto* kind : {"writing/", "laid/"}) {
+        auto names = storage.names(kind + *part);
+        if (!names) return std::unexpected(names.error());
+        going.append_range(std::move(*names));
+    }
     for (const auto root : kRoots) {
         const auto names = storage.names(root);
         if (!names) return std::unexpected(names.error());
@@ -727,7 +707,11 @@ Result<Collected> Store::collect() {
         if (!there) return std::unexpected(there.error());
         if (!*there) return fail(Cause::damaged, "the store lacks " + id.text() + ": nothing was removed");
     }
-    if (auto cleared = clear_laid(place_); !cleared) return std::unexpected(cleared.error());
+    // Laid out trees are made again when asked for, and their second names hold contents. Those a branch reads stay.
+    const auto laid = working_laid(place_);
+    if (!laid) return std::unexpected(laid.error());
+    const auto read = *laid | std::views::transform(&Laid::name) | std::ranges::to<std::set<std::string>>();
+    if (auto cleared = clear_laid(*place_.history, place_.at(), read); !cleared) return std::unexpected(cleared.error());
     Storage& storage = place_.history->storage();
     Collected out;
     // What names goes before what is named.

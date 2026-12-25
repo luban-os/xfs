@@ -18,6 +18,8 @@
 | `rules/<scope>` | how many of the last versions of a chain are kept; absent: all |
 | `work/<scope>/<branch>/` | a working directory and its state |
 | `frozen/<tree>/`, `frozen/<tree>-<part>/` | a version laid out to be read, all of it or what a branch is shown |
+| `frozen/<tree>+<full>+<what>-<random>/` | a version as one layer over the laid out `frozen/<full>` |
+| `laid/<scope>/<name>` | what is noted of `frozen/<name>`: what it holds and when it was last used |
 | `tmp/` | what is being written. It is emptied when the store is opened |
 
 A store is made in an empty directory; a directory that holds something else is refused. A store of format 1,
@@ -26,7 +28,7 @@ which has no packs, is opened as it is and said to be of format 2 before anythin
 `<scope>`, `<branch>` and `<name>` are written with `a`-`z`, `0`-`9`, `-` and `_` as they are and every other
 byte as `%xx`, so that two names differ on a volume that ignores case.
 
-The files under `scopes`, `recorded`, `before`, `kept`, `cache` and `rules` hold `<length>`, a line's end and
+The files under `scopes`, `recorded`, `before`, `kept`, `cache`, `rules` and `laid` hold `<length>`, a line's end and
 `<length>` bytes; a version is named by `sha256:<64 hex digits>`. Such a file is written as `<name>.new`,
 flushed and renamed. When `<name>` is absent, a whole `<name>.new` is read in its place.
 
@@ -159,6 +161,15 @@ could not hold. An item that begins with `!` takes what it names out of its list
 The name of a laid out version is its tree, followed where not all of it is shown by `-` and 16 hex digits
 of the SHA-256 of the names left out. Collecting removes those that no branch reads, and they are made again
 when asked for.
+
+A layer's directory holds `kept/`, what the environment keeps of its changes, and the empty file `ready`, which is
+made after the last name that differs: without it the layer is not read. Its name says the tree it shows, the full one
+it stands on, and in `<what>` which selection of names it is of. A branch names the layer it reads in `apart`; when
+that one is held by another program or is not whole, opening the branch names another of the same contents there.
+What a layer stands on is collected no sooner than the layer, and a layer that a program still reads through stays.
+
+`laid/<scope>/<name>` is one line, `<what> <tree> <names> <bytes> <made> <used>`: the selection, the tree, how many
+names are shown, about how many bytes it takes, and two times in nanoseconds since 1970. It only saves work.
 
 ## Directories others write into
 
