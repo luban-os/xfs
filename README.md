@@ -20,7 +20,7 @@ scope->write_back(done->version, project_directory, first->version);
 | Module | What it holds |
 |---|---|
 | `luban.xfs` | recording, branches, changes, merging, writing back, and collecting what nothing needs |
-| `luban.xfs.serve` | answers to FUSE requests about a directory, as bytes |
+| `luban.xfs.serve` | answers to FUSE requests about a directory, or several by name, as bytes |
 | `luban.xfs.names` | opening what has a name in a directory others write into, never through a link |
 
 ## What it is not

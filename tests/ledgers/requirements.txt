@@ -128,6 +128,10 @@ XFS-GIVEN
 # the directory holds, from several threads at once
 XFS-SERVE
 
+# several directories are served under their names at one top, added and removed while requests are answered: what was
+# open in a removed one answers an error, the rest goes on, and nothing is moved or linked from one into another
+XFS-SERVE-SEVERAL
+
 # nothing outside the directory served is reached, whatever is sent
 XFS-SERVE-BOUNDS
 

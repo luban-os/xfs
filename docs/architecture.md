@@ -50,7 +50,7 @@ openkal
 | `storage`, `disk`, `pack` | where objects are kept: the interface and memory; a directory; packs | files, content |
 | `files`, `tree`, `content`, `error` | names beneath a directory; the data; failures | names, openkal |
 | `names` | opening by name from directory to directory, never through a link | openkal |
-| `serve` | a directory presented over FUSE, as bytes: to a VM's device, say | names, openkal |
+| `serve` | a directory, or several by name, presented over FUSE as bytes: to a VM's device, say | names, openkal |
 
 ## How it goes
 
@@ -73,6 +73,11 @@ openkal
    and what would stay, removing nothing.
 
 A file that whoever records may not read is left out of the version, and noted.
+
+A `serve::Server` answers about one directory, or (`Server::several`) about those a caller adds and removes by name while
+it serves. The top of several is nothing on a volume: nothing is made or renamed there, and nothing is moved or linked
+from one directory into another. `remove` waits for the requests that are walking directories, so that the caller may
+close what it gave; what was open in it answers "not there" from then on.
 
 How a change is noticed: `snapshot` (`record.cppm`) lists every directory, on several threads, and reads only the files
 whose size, times, identity or right to execute differ from what was noted when they were last read (`Cache`). A file
@@ -141,5 +146,7 @@ The CI gate (`mtest gate`) fails when a requirement of `tests/ledgers/requiremen
 - Kept apart: an overlay on Linux (some volumes), a clone on macOS (APFS); Windows copies every branch.
 - A program started with a branch kept apart as its directory cannot ask for that directory's path on Linux
   (`getcwd` fails): the handle has no name there.
+- Of several served directories, a symbolic link is answered as it is: a client resolves a relative one in its own
+  tree, where another of them lies beside. What a client has cached of a removed one stays in its cache.
 - On Windows the volume records no right to execute: a file keeps the one xfs last knew.
 - A branch leaves out, and reports (`unplaced`), names a volume cannot hold, such as two differing only in capitals.
