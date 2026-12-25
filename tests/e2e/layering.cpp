@@ -6,6 +6,7 @@ import luban.xfs.test.support;
 import mcpplibs.mtest;
 import mcpplibs.os.fs;
 import openkal.conn;
+import openkal.fs;
 import openkal.process;
 import openkal.types;
 
@@ -56,6 +57,18 @@ Dir given(kal_dir directory) {
     kal::conn::close(mine), kal::conn::close(theirs);
     expect(fatal(done && in.kind == kal::kind::dir));
     return Dir {kal_dir {in.h}};
+}
+
+// Whether a branch shows what it was made of where that lies, so that whoever has the branch's directory holds both. Where the
+// system gives it a copy that shares what does not change, a clone, it holds the copy alone, and what that was made of is free.
+bool shows_through() {
+    const Dir made_of = scratch("made-of"), keeps = scratch("keeps");
+    write(made_of.get(), "a", "one");
+    kal_dir apart {};
+    expect(fatal(eq(kal_fs_dir_apart(made_of.get(), keeps.get(), &apart), kal_ok)));
+    const Dir branch {apart};
+    write(made_of.get(), "a", "two");
+    return read(branch.get(), "a") == "two";
 }
 
 // `count` files in directories of ten.
@@ -256,13 +269,15 @@ E2E Xfs__ALayerServesAgainAfterTheStoreWasClosed{"Xfs.ALayerServesAgainAfterTheS
     expect(laid(w).layers == before);
     expect(eq(read(two.directory(), "d2/f2"), std::string{"of two"}) && !there(two.directory(), "d2/f3"));
 
-    // Somebody still has the directory of one branch, as a program started before a restart does: the layer is theirs.
+    // Somebody still has the directory of one branch, as a program started before a restart does: the layer is theirs, where
+    // they read through it.
+    const unsigned more = shows_through() ? 1 : 0;
     Dir theirs = given(two.directory());
     two = {};
     w.reopen();
     auto four = w.derive(second, "four");
-    expect(eq(w.placed(), 1u));
-    expect(eq(laid(w).layers.size(), before.size() + 1));
+    expect(eq(w.placed(), more));
+    expect(eq(laid(w).layers.size(), before.size() + more));
     expect(eq(held_in(four.directory()), held_in(w.project.get())));
     // And a branch that stood on that layer is opened over one that holds the same.
     four = {};
@@ -389,13 +404,15 @@ E2E Xfs__ALayerKeepsTheFullOneItStandsOn{"Xfs.ALayerKeepsTheFullOneItStandsOn", 
     static_cast<void>(must(w.store.collect()));
     expect(laid(w).full.size() == 1 && laid(w).layers.size() == 1);
     expect(eq(held_in(two.directory()), held_in(w.project.get())));
-    // A program that outlives its branch still reads through the layer: it stays.
+    // A program that outlives its branch still reads through the layer: it stays. A copy went with its branch.
     Dir theirs = given(two.directory());
     must(two.discard());
     two = {};
     static_cast<void>(must(w.store.collect()));
-    expect(laid(w).full.size() == 1 && laid(w).layers.size() == 1);
-    expect(eq(read(theirs.get(), "d1/f1"), std::string{"another"}) && eq(read(theirs.get(), "d2/f2"), std::string{"file 22\n"}));
+    if (shows_through()) {
+        expect(laid(w).full.size() == 1 && laid(w).layers.size() == 1);
+        expect(eq(read(theirs.get(), "d1/f1"), std::string{"another"}) && eq(read(theirs.get(), "d2/f2"), std::string{"file 22\n"}));
+    }
     theirs = Dir{};
     static_cast<void>(must(w.store.collect()));
     expect(laid(w).full.empty() && laid(w).layers.empty());
