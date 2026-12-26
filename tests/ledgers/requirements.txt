@@ -41,6 +41,23 @@ XFS-CHANGE-TIME
 # alone is recorded; nothing carried reaches the store; a list may take out names of what it takes in
 XFS-RECORD-RULES
 
+# where changes are kept apart, a version that differs little from the last one laid out in full is one layer over it,
+# which costs what differs; a layer stands on a full one only, and what it holds is what a full one would hold
+XFS-LAYER
+
+# a program that is started in a branch over a layer reads, writes, removes, replaces a directory and gives and takes
+# the right to execute as in any directory
+XFS-LAYER-PROGRAM
+
+# a layer that is not whole is never read; one that somebody else still reads through is replaced for who asks, without
+# an error; what a layer stands on is collected only after it
+XFS-LAYER-HELD
+
+# of the laid out versions no branch reads, a caller can have the last full one of each scope and the layer on it used last
+# kept, within an age, a size and the free room it states, the least lately used going first and nothing that is in use;
+# what becomes of each can be asked without removing anything
+XFS-KEEP
+
 # a name is any bytes a volume takes, and a directory any depth
 XFS-NAMES
 
@@ -61,6 +78,11 @@ XFS-STORE-ONE-WRITER
 # a record holds the directory as it was at one moment, also while it is being changed, or says that it
 # is being changed
 XFS-RECORD
+
+# where nothing differs from the last record its version is the answer, by looking alone: no file is read, nothing is
+# asked of the store, no tree is made and nothing is written; where something differs, only the directories on the way
+# to it are made again. A record that another has replaced is not answered from
+XFS-RECORD-UNCHANGED
 
 # what a version does not hold as the directory does is reported
 XFS-RECORD-REPORTS
@@ -105,6 +127,10 @@ XFS-GIVEN
 # a directory answered to as the FUSE protocol asks: what is read and written through requests is what
 # the directory holds, from several threads at once
 XFS-SERVE
+
+# several directories are served under their names at one top, added and removed while requests are answered: what was
+# open in a removed one answers an error, the rest goes on, and nothing is moved or linked from one into another
+XFS-SERVE-SEVERAL
 
 # nothing outside the directory served is reached, whatever is sent
 XFS-SERVE-BOUNDS

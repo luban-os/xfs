@@ -99,7 +99,8 @@ Result<Directory> open_directory(const Base& base, std::string_view path);    //
 Result<Directory> make_directories(const Base& base, std::string_view path);  // and those above it
 Result<void> make_directory(const Base& base, std::string_view path);
 Result<void> remove_name(const Base& base, std::string_view path);            // a file, a link, an empty directory
-Result<void> remove_all(const Base& base, std::string_view path);             // and all beneath; absent is no error
+// And all beneath, for its owner: a directory a program closed behind it is opened up where the system has a way to. Absent is no error.
+Result<void> remove_all(const Base& base, std::string_view path);
 Result<void> rename_name(const Base& from, std::string_view a, const Base& to, std::string_view b);
 Result<std::string> read_link(const Base& base, std::string_view path);
 Result<void> make_link(const Base& base, std::string_view path, std::string_view target);
@@ -113,6 +114,11 @@ Result<std::string> read_text(const Base& base, std::string_view path);       //
 Result<void> write_text(const Base& base, std::string_view path, std::string_view bytes, bool durable);
 
 bool volume_has(kal_dir directory, kal::fs::props property);
+
+// The names that may be other than they were in a directory whose changes are kept apart, as what they are `kept` in has them written
+// down: each itself and all beneath it, and one may be gone. No change is left out. Nothing where there is no such account, or where it
+// cannot be read now.
+std::optional<std::vector<std::string>> touched(kal_dir kept);
 std::string random_name();
 std::int64_t now_ns();
 
@@ -123,6 +129,7 @@ Result<void> in_parallel(std::size_t count, const std::function<Result<void>(std
 
 module :private;
 
+import luban.xfs.optional;
 import luban.xfs.names;
 
 namespace luban::xfs {
@@ -353,23 +360,32 @@ Result<void> remove_all(const Base& base, std::string_view path) {
     if (!info) return std::unexpected(info.error());
     if (info->node == Node::absent) return {};
     if (info->node != Node::directory) return remove_name(base, path);
+    // What a directory refuses is asked of it once more when its owner may change it: a language closes its cache of what it
+    // fetched, and a program any directory of its own.
+    const auto in = [&](std::string_view directory, const auto& act) {
+        auto done = act();
+        if (done || done.error().cause != Cause::not_allowed) return done;
+        const auto at = place(base, directory);
+        return at && names::open_up(at->dir, at->name) == kal_ok ? act() : std::move(done);
+    };
     // Directories that are still to go, the deepest last; one is removed when it is met again, emptied.
     std::vector<std::pair<std::string, bool>> todo {{std::string{path}, false}};
     while (!todo.empty()) {
         auto [name, emptied] = std::move(todo.back());
         todo.pop_back();
         if (emptied) {
-            if (auto removed = remove_name(base, name); !removed) return removed;
+            const auto remove = [&] { return remove_name(base, name); };
+            if (auto removed = name.size() == path.size() ? remove() : in(std::string_view{name}.substr(0, name.rfind('/')), remove); !removed) return removed;
             continue;
         }
-        const auto directory = open_directory(base, name);
+        const auto directory = in(name, [&] { return open_directory(base, name); });
         if (!directory) return std::unexpected(directory.error());
-        const auto names = list(*directory, name);
-        if (!names) return std::unexpected(names.error());
+        const auto listed = in(name, [&] { return list(*directory, name); });
+        if (!listed) return std::unexpected(listed.error());
         todo.emplace_back(name, true);
-        for (const auto& [child, what] : *names) {
+        for (const auto& [child, what] : *listed) {
             if (what.node == Node::directory) todo.emplace_back(name + "/" + child, false);
-            else if (auto removed = remove_name(directory->get(), child); !removed) return removed;
+            else if (auto removed = in(name, [&] { return remove_name(directory->get(), child); }); !removed) return removed;
         }
     }
     return {};
@@ -432,6 +448,34 @@ Result<Names> list(const Base& base, std::string_view path) {
     const auto opened = open_directory(base, path);
     if (!opened) return std::unexpected(opened.error());
     return list(*opened, path);
+}
+
+std::optional<std::vector<std::string>> touched(kal_dir kept) {
+    const auto begin = optional::apart_begin();
+    const auto next  = optional::apart_next();
+    if (begin == nullptr || next == nullptr) return std::nullopt;
+    enum : int { written = 1, removed = 2, beneath = 3, replaced = 4 };
+    std::vector<std::string>    out, todo {""};
+    std::array<char, kName> name;
+    while (!todo.empty()) {
+        const auto at = std::move(todo.back());
+        todo.pop_back();
+        kal_uintptr iterator = 0;
+        if (const int e = begin(kept, at.data(), at.size(), &iterator); e == kal_err_not_found) continue;    // nothing beneath it
+        else if (e != kal_ok) return std::nullopt;
+        while (iterator != 0) {
+            kal_uintptr length = 0;
+            int         what   = 0;
+            if (next(kept, &iterator, name.data(), name.size(), &length, &what) != kal_ok || length > name.size()) return std::nullopt;
+            if (length == 0) continue;
+            auto path = at.empty() ? std::string{name.data(), length} : std::format("{}/{}", at, std::string_view{name.data(), length});
+            if (what == beneath) todo.push_back(std::move(path));
+            else if (what == written || what == removed || what == replaced) out.push_back(std::move(path));
+            else return std::nullopt;
+        }
+    }
+    std::ranges::sort(out);
+    return out;
 }
 
 Result<Names> list(const Directory& directory, std::string_view called) {

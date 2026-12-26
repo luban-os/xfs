@@ -54,6 +54,23 @@ Bench Xfs__WhatARecordCosts{"Xfs.WhatARecordCosts", tag{"bench"}, [] {
     }, kFew);
 
     bench::each("record.unchanged", [&] { static_cast<void>(must(scope.record(project.get(), "again"))); }, kFew);
+    // As unchanged, by a store that remembers nothing yet: the last record is read from the disk first.
+    bench::each("record.reopened", [&](bench::lap& l) {
+        l.pause();
+        scope = xfs::Scope{};
+        store = xfs::Store{};
+        store = must(xfs::Store::open(store_at.get()));
+        scope = must(store.scope("p"));
+        l.resume();
+        static_cast<void>(must(scope.record(project.get(), "again")));
+    }, kFew);
+    int changed = 0;
+    bench::each("record.one", [&](bench::lap& l) {
+        l.pause();
+        write(project.get(), name(0), std::format("changed {}", ++changed));
+        l.resume();
+        static_cast<void>(must(scope.record(project.get(), "one")));
+    }, kFew);
 }};
 
 Bench Xfs__WhatABranchCosts{"Xfs.WhatABranchCosts", tag{"bench"}, [] {
@@ -89,6 +106,22 @@ Bench Xfs__WhatABranchCosts{"Xfs.WhatABranchCosts", tag{"bench"}, [] {
     derive("derive.copy", xfs::Way::copy);
     // Apart where changes can be kept apart, after the version was laid out once; else a copy again.
     derive("derive.apart", xfs::Way::apart);
+    // The same by a store that was opened a moment ago: what is laid out is looked at once.
+    bench::each("derive.reopened", [&](bench::lap& l) {
+        l.pause();
+        work = xfs::WorkingDirectory{};
+        if (branches > 0) static_cast<void>(scope.drop(std::format("b{}", branches)));
+        scope = xfs::Scope{};
+        store = xfs::Store{};
+        store = must(xfs::Store::open(store_at.get()));
+        scope = must(store.scope("p"));
+        const auto next = std::format("b{}", ++branches);
+        l.resume();
+        work = must(scope.derive(version, next, {}, std::nullopt, xfs::Way::apart));
+    }, kFew);
+    must(work.discard());
+    work = xfs::WorkingDirectory{};
+    must(scope.drop(std::format("b{}", branches)));
     // A version laid out for the first time, which the first branch kept apart waits for.
     const Dir changing = scratch("changing");
     fill(changing.get());
@@ -100,6 +133,27 @@ Bench Xfs__WhatABranchCosts{"Xfs.WhatABranchCosts", tag{"bench"}, [] {
         l.resume();
         static_cast<void>(must(scope.freeze(next)));
     }, kFew);
+
+    // What a run waits for when one file changed since the last: the version is laid out and a branch of it made.
+    {
+        std::string open;
+        const auto close = [&] {
+            if (open.empty()) return;
+            work = xfs::WorkingDirectory{};
+            must(scope.drop(open));
+            open.clear();
+        };
+        bench::each("derive.next", [&](bench::lap& l) {
+            l.pause();
+            close();
+            write(changing.get(), name(0), std::format("derived {}", ++made));
+            const auto next = must(scope.record(changing.get(), "next")).version;
+            open = std::format("n{}", made);
+            l.resume();
+            work = must(scope.derive(next, open, {}, std::nullopt, xfs::Way::apart));
+        }, kFew);
+        close();
+    }
 
     work = must(scope.derive(version, "c"));
     bench::each("changes.none", [&] { expect(must(work.changes()).changes.empty()); }, kFew);

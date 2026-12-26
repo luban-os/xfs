@@ -2,6 +2,7 @@
 // runs this same set.
 import std;
 import luban.xfs;
+import luban.xfs.optional;
 import luban.xfs.test.support;
 import mcpplibs.mtest;
 
@@ -257,6 +258,29 @@ E2E Xfs__AWorkingDirectorySurvivesAnEnd{"Xfs.AWorkingDirectorySurvivesAnEnd", ta
     }
 }};
 
+// A language closes its cache of what it fetched, and what is closed stood in the way of its branch's end for ever.
+E2E Xfs__WhatAProgramClosedGoesWithItsBranch{"Xfs.WhatAProgramClosedGoesWithItsBranch", tag{"derive"}, clause{"XFS-DERIVE"}, [] {
+    const auto writable = xfs::optional::set_writable();
+    const auto closed = [&](kal_dir in, std::string_view name) { return writable != nullptr && writable(in, name.data(), name.size(), 0) == kal_ok; };
+    for (const auto way : ways()) {
+        World w;
+        write(w.project.get(), "a", "a");
+        auto scope = w.scope();
+        const auto version = must(scope.record(w.project.get(), "first")).version;
+        auto work = must(scope.derive(version, "agent", {}, std::nullopt, way));
+        write(work.directory(), "cache/module/file", "fetched");
+        write(work.directory(), "cache/module/beneath/file", "fetched");
+        write(work.directory(), "cache/list", "one");
+        for (const auto* name : {"cache/module/beneath/file", "cache/module/beneath", "cache/module", "cache"})
+            if (!closed(work.directory(), name)) skip("this system has no way to say who may write (openkal 0.27.6)");
+        const auto changes = said(must(work.commit("run")).changes);
+        expect(std::ranges::contains(changes, "added cache/module/beneath/file") && eq(changes.size(), 6u)) << "with the three directories";
+        must(work.discard());
+        expect(must(w.store.usage()).working.empty()) << "nothing of it is left";
+        must(scope.drop("agent"));
+    }
+}};
+
 E2E Xfs__NamesAreAnyBytesAndDirectoriesAnyDepth{"Xfs.NamesAreAnyBytesAndDirectoriesAnyDepth", tag{"derive"},
                                                 clause{"XFS-NAMES"}, [] {
     World w;
@@ -286,10 +310,16 @@ E2E Xfs__NamesAreAnyBytesAndDirectoriesAnyDepth{"Xfs.NamesAreAnyBytesAndDirector
     must(work.discard());
 }};
 
-// Random work in a branch against a plain map of what should be there.
+// Random work in a branch against a plain map of what should be there. XFS_RANDOM_SEEDS=<first>-<last>: how much of it.
 E2E Xfs__RandomWorkIsFoundAndKept{"Xfs.RandomWorkIsFoundAndKept", tag{"derive"}, clause{"XFS-CHANGES"}, [] {
+    unsigned from = 1, to = 3;
+    if (const char* said = std::getenv("XFS_RANDOM_SEEDS")) {
+        char* rest = nullptr;
+        from = static_cast<unsigned>(std::strtoul(said, &rest, 10));
+        to   = *rest == '-' ? static_cast<unsigned>(std::strtoul(rest + 1, nullptr, 10)) : from;
+    }
     for (const auto way : ways()) {
-        for (const unsigned seed : {1u, 2u, 3u}) {
+        for (unsigned seed = from; seed <= to; ++seed) {
             std::mt19937 random {seed};
             const auto below = [&](unsigned n) { return random() % n; };
             World w;
@@ -306,7 +336,12 @@ E2E Xfs__RandomWorkIsFoundAndKept{"Xfs.RandomWorkIsFoundAndKept", tag{"derive"},
                 for (auto end = path.find('/'); end != path.npos; end = path.find('/', end + 1))
                     if (const auto parent = path.substr(0, end); there(at, parent) && !is_directory(at, parent))
                         remove(at, parent);
-                switch (below(4)) {
+                switch (below(5)) {
+                    case 4:
+                        // Where a system moves no directory there, nothing is moved.
+                        if (const auto to = some_path(); there(at, path) && !there(at, to) && (!to.contains('/') || is_directory(at, to.substr(0, to.rfind('/')))) && !to.starts_with(path + "/"))
+                            static_cast<void>(kal_fs_rename(at, path.data(), path.size(), at, to.data(), to.size()));
+                        break;
                     case 0: remove(at, path); break;
                     case 1: remove(at, path); make_dirs(at, path); break;
                     default:
@@ -361,6 +396,33 @@ E2E Xfs__ARightGivenIsAChange{"Xfs.ARightGivenIsAChange", tag{"derive"}, clause{
         set_executable(work.directory(), "src/a.cpp");
         expect(said(must(work.changes()).changes) == Lines{"attributes src/a.cpp"});
     }
+}};
+
+// Others work in the directory carried names are copied from, `git gc` that packs what lay in directories: what goes meanwhile
+// is not there, and the branch is made.
+E2E Xfs__WhatGoesWhileItIsCarriedIsNotThere{"Xfs.WhatGoesWhileItIsCarriedIsNotThere", tag{"derive"}, clause{"XFS-RECORD-RULES"}, [] {
+    World w;
+    write(w.project.get(), "file", "original");
+    write(w.project.get(), ".env", "KEY=secret\n");
+    auto scope = w.scope({{}, {".env"}, {}, 0});
+    const auto version = must(scope.record(w.project.get(), "first")).version;
+    std::jthread other{[&](const std::stop_token& enough) {
+        while (!enough.stop_requested())
+            for (int i = 0; i < 64; ++i) {
+                const auto at = std::format("many/{}", i);
+                static_cast<void>(xfs::make_directories(w.project.get(), at));
+                static_cast<void>(xfs::write_text(w.project.get(), at + "/.env", "x", false));
+                static_cast<void>(xfs::remove_all(w.project.get(), std::format("many/{}", (i + 32) % 64)));
+            }
+    }};
+    int made = 0;
+    for (const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{1}; std::chrono::steady_clock::now() < until; ++made) {
+        const auto name = std::format("b{}", made);
+        const auto work = scope.derive(version, name, {}, w.project.get(), Way::copy);
+        expect(fatal(work.has_value())) << made << ": " << (work ? "" : work.error().what);
+        expect(there(work->directory(), ".env") && there(work->directory(), "file"));
+    }
+    expect(gt(made, 2));
 }};
 
 // A carried file takes the place of what the version holds under that name, all of it.
@@ -669,4 +731,34 @@ E2E Xfs__WhatWasGivenOnceIsKnown{"Xfs.WhatWasGivenOnceIsKnown", tag{"write-back"
     expect(given[1] == xfs::GivenFile{".env", xfs::ContentId::of("B=2\n"), xfs::ContentId::of("B=2\n")});
     write(work.directory(), ".env", "B=3\n");
     expect(eq(text_of(scope, must(work.commit("run")).version, ".env"), std::string{"B=3\n"}));
+}};
+
+// A branch in which one file changed: listing and recording it make again only the directories on the way to it.
+E2E Xfs__WhatABranchChangedCostsWhatItChanged{"Xfs.WhatABranchChangedCostsWhatItChanged", tag{"derive"},
+                                              clause{"XFS-RECORD-UNCHANGED"}, clause{"XFS-CHANGES"}, [] {
+    for (const auto way : ways()) {
+        World w;
+        for (int i = 0; i < 40; ++i) write(w.project.get(), std::format("d{}/e{}/f{:02}", i % 4, i % 2, i), "x");
+        auto scope = w.scope();
+        const auto version = must(scope.record(w.project.get(), "first")).version;
+        auto work = must(scope.derive(version, "agent", {}, std::nullopt, way));
+        auto before = w.store.work();
+        expect(must(work.changes()).changes.empty());
+        expect(must(work.commit("nothing")).changes.empty());
+        expect(eq(w.store.work().trees, before.trees));
+        write(work.directory(), "d1/e1/f01", "changed");
+        before = w.store.work();
+        const auto first = must(work.commit("one"));
+        expect(said(first.changes) == Lines{"changed d1/e1/f01"});
+        expect(eq(w.store.work().trees - before.trees, std::uint64_t{3}));
+        // And again from what was just recorded.
+        remove(work.directory(), "d2/e0");
+        write(work.directory(), "d3/e1/g", "new");
+        before = w.store.work();
+        const auto second = must(work.commit("two"));
+        expect(eq(w.store.work().trees - before.trees, std::uint64_t{4}));
+        const Dir anew = scratch("anew");
+        auto other = must(xfs::Store::open(anew.get()));
+        expect(must(must(other.scope("p")).record(work.directory(), "r")).version.tree == second.version.tree);
+    }
 }};

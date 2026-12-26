@@ -2,6 +2,7 @@
 import std;
 import luban.xfs;
 import luban.xfs.test.support;
+import openkal.time;
 import mcpplibs.mtest;
 
 using namespace mcpplibs::mtest;
@@ -331,4 +332,151 @@ E2E Xfs__WhatMayNotBeReadIsLeftOutAndSaid{"Xfs.WhatMayNotBeReadIsLeftOutAndSaid"
     for (const auto* name : {"out/closed", "shut", "made"}) stdfs::permissions(in_store / name, stdfs::perms::owner_all, why);
     expect(eq(done.changes.size(), 1uz) && eq(done.changes.front().path, std::string{"a"}));
     expect(done.refused == std::vector<xfs::Refused>{{"made", xfs::Why::unreadable}, {"out/closed", xfs::Why::unreadable}, {"shut", xfs::Why::unreadable}});
+}};
+
+namespace {
+
+xfs::Work since(const xfs::Store& store, const xfs::Work& before) {
+    const auto now = store.work();
+    return {now.read - before.read, now.asked - before.asked, now.trees - before.trees, now.records - before.records,
+            now.placed - before.placed};
+}
+
+std::string said(const xfs::Work& work) {
+    return std::format("read {} asked {} trees {} records {} placed {}", work.read, work.asked, work.trees, work.records,
+                       work.placed);
+}
+
+// The same directory recorded by a store that knows nothing of it.
+xfs::ContentId recorded_anew(kal_dir project) {
+    const Dir at = scratch("anew");
+    auto store = must(xfs::Store::open(at.get()));
+    auto scope = must(store.scope("p"));
+    return must(scope.record(project, "anew")).version.tree;
+}
+
+// Thirty files in three directories, one of them in another, and a link where the volume has them.
+void fill_tree(kal_dir at, kal_dir beside) {
+    for (int i = 0; i < 30; ++i) write(at, std::format("d{}/f{:02}", i % 3, i), std::format("content {}", i));
+    write(at, "d0/deep/er/file", "deep");
+    make_dirs(at, "empty");
+    if (can_link(at)) make_link(at, "link", "d0/f00");
+    await_change_time(at, "d0/deep/er/file", beside);
+}
+
+}  // namespace
+
+E2E Xfs__ADirectoryAsItWasIsAnsweredByLookingAlone{"Xfs.ADirectoryAsItWasIsAnsweredByLookingAlone", tag{"record"},
+                                                   clause{"XFS-RECORD-UNCHANGED"}, [] {
+    const Dir project = scratch("project"), beside = scratch("beside"), at = scratch("store");
+    fill_tree(project.get(), beside.get());
+    auto store = must(xfs::Store::open(at.get()));
+    const auto first = must(store.scope("p").and_then([&](xfs::Scope scope) { return scope.record(project.get(), "first"); }));
+    expect(eq(said(since(store, {})), std::string{"read 31 asked 0 trees 7 records 1 placed 0"}));
+
+    // By the same handle of the store, and by one that is given out later.
+    for (int i = 0; i < 2; ++i) {
+        auto scope = must(store.scope("p"));
+        const auto before = store.work();
+        const auto again = must(scope.record(project.get(), "again"));
+        expect(again.version == first.version);
+        expect(eq(said(since(store, before)), std::string{"read 0 asked 0 trees 0 records 0 placed 0"}));
+    }
+    // By a store that was opened after: what was written of the record says it.
+    store = xfs::Store{};
+    store = must(xfs::Store::open(at.get()));
+    auto scope = must(store.scope("p"));
+    expect(must(scope.record(project.get(), "opened anew")).version == first.version);
+    expect(eq(said(since(store, {})), std::string{"read 0 asked 0 trees 0 records 0 placed 0"}));
+
+    // One file, deep down: it is read, and only the directories on the way to it are made again.
+    write(project.get(), "d0/deep/er/file", "other");
+    await_change_time(project.get(), "d0/deep/er/file", beside.get());
+    auto before = store.work();
+    const auto second = must(scope.record(project.get(), "second")).version;
+    auto done = since(store, before);
+    expect(eq(done.read, std::uint64_t{1}) && eq(done.trees, std::uint64_t{4}) && eq(done.records, std::uint64_t{1})) << said(done);
+    expect(second.tree != first.version.tree && second.tree == recorded_anew(project.get()));
+
+    // Names that come and go, and one kind in the place of another.
+    remove(project.get(), "d1");
+    write(project.get(), "d1", "a file now");
+    remove(project.get(), "d2/f02");
+    make_dirs(project.get(), "d2/f02/within");
+    write(project.get(), "new/name", "n");
+    await_change_time(project.get(), "new/name", beside.get());
+    before = store.work();
+    const auto third = must(scope.record(project.get(), "third")).version;
+    done = since(store, before);
+    expect(eq(done.read, std::uint64_t{2})) << said(done);
+    expect(third.tree == recorded_anew(project.get()));
+    before = store.work();
+    expect(must(scope.record(project.get(), "third again")).version == third);
+    expect(eq(said(since(store, before)), std::string{"read 0 asked 0 trees 0 records 0 placed 0"}));
+}};
+
+// Two writes within the clock's step leave the same size and times: a file that was changed that lately is read again,
+// however the directory looks.
+E2E Xfs__AFileChangedALittleWhileAgoIsReadAgain{"Xfs.AFileChangedALittleWhileAgoIsReadAgain", tag{"record"},
+                                                clause{"XFS-RECORD-UNCHANGED"}, clause{"XFS-CHANGE-TIME"}, [] {
+    const Dir project = scratch("project"), at = scratch("store");
+    auto store = must(xfs::Store::open(at.get()));
+    auto scope = must(store.scope("p"));
+    write(project.get(), "a", "one");
+    // A time without a part below a millisecond is taken to be of a coarse clock: two seconds are not told apart.
+    const auto coarse = static_cast<std::int64_t>(kal_time_wall()) / 1'000'000 * 1'000'000;
+    set_time(project.get(), "a", coarse);
+    const auto first = must(scope.record(project.get(), "first")).version;
+    auto before = store.work();
+    expect(must(scope.record(project.get(), "again")).version == first);
+    expect(eq(since(store, before).read, std::uint64_t{1})) << said(since(store, before));
+    write(project.get(), "a", "two");
+    set_time(project.get(), "a", coarse);
+    expect(must(scope.record(project.get(), "other")).version.tree != first.tree);
+}};
+
+// What is remembered is only as good as the store's word that it is of the last record.
+E2E Xfs__ARecordThatAnotherReplacedIsNotAnsweredFrom{"Xfs.ARecordThatAnotherReplacedIsNotAnsweredFrom", tag{"record"},
+                                                     clause{"XFS-RECORD-UNCHANGED"}, [] {
+    const Dir project = scratch("project"), beside = scratch("beside"), area = scratch("area");
+    write(project.get(), "a", "a");
+    write(project.get(), "b", "b");
+    await_change_time(project.get(), "b", beside.get());
+    const auto storage = xfs::memory_storage();
+    auto one = must(xfs::Store::with(storage, area.get()));
+    auto other = must(xfs::Store::with(storage, area.get()));
+    auto mine = must(one.scope("p"));
+    const auto first = must(mine.record(project.get(), "first")).version;
+    // The directory is as it was, and the other records less of it under the same name.
+    auto theirs = must(other.scope("p", {{"b"}, {}, {}, 0}));
+    const auto second = must(theirs.record(project.get(), "second")).version;
+    expect(second.tree != first.tree);
+    const auto third = must(mine.record(project.get(), "third")).version;
+    expect(third.id != first.id && third.tree == first.tree) << "the last record is not the first one any more";
+    expect(third.parents == std::vector{second.id});
+    expect(must(mine.recorded()) == std::optional{third});
+    // And the other way about, by what each has kept in memory.
+    const auto fourth = must(theirs.record(project.get(), "fourth")).version;
+    expect(fourth.tree == second.tree && fourth.parents == std::vector{third.id});
+}};
+
+// The store lost what it was said to hold: what is remembered of the directory does not keep it from being put again.
+E2E Xfs__WhatTheStoreLostIsPutAgainByARecord{"Xfs.WhatTheStoreLostIsPutAgainByARecord", tag{"record"},
+                                             clause{"XFS-RECORD-UNCHANGED"}, [] {
+    const Dir project = scratch("project"), beside = scratch("beside"), at = scratch("store");
+    write(project.get(), "f", "the contents\n");
+    await_change_time(project.get(), "f", beside.get());
+    auto store = must(xfs::Store::open(at.get()));
+    auto scope = must(store.scope("p"));
+    const auto version = must(scope.record(project.get(), "v")).version;
+    const auto packs = open(at.get(), "packs");
+    const auto pack = names(packs.get()).begin()->first;
+    auto bytes = read(packs.get(), pack);
+    const auto found = bytes.find("the contents\n");
+    expect(fatal(found != std::string::npos));
+    bytes.replace(found, 3, "THE");
+    write(packs.get(), pack, bytes);
+    expect(!scope.derive(version, "agent").has_value());
+    expect(must(scope.record(project.get(), "v")).version == version);
+    static_cast<void>(must(scope.derive(version, "agent")));
 }};
