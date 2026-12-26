@@ -36,11 +36,16 @@ struct Collected {
     Amount contents, trees, versions;    // what was removed
 };
 
+// What a store remembers of the directories it has recorded, so that one that is as it was is answered at once.
+struct Memo;
+
 // A directory with a history of its own. It is a handle on the store: copy it as wanted.
 class Scope {
 public:
     // What `from` holds now, as a version after the last one recorded. Others may be writing: the
-    // version is of one moment, or the call says the directory is being changed.
+    // version is of one moment, or the call says the directory is being changed. Where nothing differs from
+    // the last record it is that record's version: the directory is looked through and nothing else is done. The
+    // store keeps the record in memory while it is open, for every scope it gave out.
     Result<Recorded> record(kal_dir from, std::string label);
     // A branch at a version, and its writable directory. `carry_from`: the directory the carried
     // names of the rules are copied from. `way`: how it is made, where that matters to the caller.
@@ -78,6 +83,7 @@ private:
     std::string name_;    // encoded
     Rules       rules_;
     Filter      filter_;
+    std::shared_ptr<Memo> memo_;
     std::string under(std::string_view kind, std::string_view name) const;
     Cache       known() const;    // of the last record()
 };
@@ -96,12 +102,19 @@ public:
     // All that is known of a scope that has no branch, for a directory that is gone; what it held goes with the next collect().
     // False, and nothing has changed, where it has one.
     Result<bool> forget(std::string_view scope);
-    // Removes what no branch, kept version or working directory needs.
-    Result<Collected> collect();
+    // Removes what no branch, kept version or working directory needs. Of the laid out versions that no branch reads,
+    // those `keeping` names stay, with what they were made from, for the next laying out.
+    Result<Collected> collect(const Keeping& keeping = {});
+    // The laid out versions there are, what they take and which of them collect(keeping) would leave. Nothing is
+    // removed.
+    Result<std::vector<LaidOut>> laid_out(const Keeping& keeping = {});
     Result<Usage> usage();
+    // What recording, committing and laying out have done since this store was opened: what costs, counted.
+    Work work() const;
 
 private:
-    Place place_;
+    Place                 place_;
+    std::shared_ptr<Memo> memo_;
 };
 
 }  // namespace luban::xfs
@@ -115,6 +128,73 @@ namespace {
 // What keeps versions: branches, kept versions, what directories held before they were written, and
 // the records of directories.
 constexpr std::array<std::string_view, 4> kRoots {"scopes", "kept", "before", "recorded"};
+
+// What a directory was when it was recorded.
+struct Remembered {
+    Version       version;
+    std::uint64_t doubts { 0 };    // History::doubts when it was made
+    Known         known;
+    Directories   trees;           // none: `known.names` are the directories and links alone
+};
+
+// The record of a directory as it is written under `cache/<scope>`: only a saving.
+constexpr std::string_view kRecord = "luban-xfs-record 1\n";
+
+struct Saved {
+    ContentId   version;
+    std::size_t entries { 0 };
+    Listing     names;    // the directories and links
+    Cache       cache;
+};
+
+std::string encode_record(const ContentId& version, const Listing& names, const Cache& cache) {
+    std::string out = std::format("{}version {}\nentries {}\n", kRecord, version.text(), names.size());
+    for (const auto& [path, entry] : names) {
+        if (entry.kind == Kind::directory) out += std::format("d {} {}\n", path.size(), path);
+        if (entry.kind == Kind::link)
+            out += std::format("l {} {} {} {}\n", entry.content.text(), entry.size, path.size(), path);
+    }
+    return out + "files\n" + encode_cache(cache);
+}
+
+// Nothing for what is not written so.
+std::optional<Saved> decode_record(std::string_view bytes) {
+    if (!bytes.starts_with(kRecord)) return std::nullopt;
+    bytes.remove_prefix(kRecord.size());
+    const auto word = [&bytes](char end) {
+        const auto at = std::min(bytes.find(end), bytes.size());
+        const auto taken = bytes.substr(0, at);
+        bytes.remove_prefix(std::min(at + 1, bytes.size()));
+        return taken;
+    };
+    const auto number = [&word](auto& into, char end) {
+        const auto text = word(end);
+        const auto [last, problem] = std::from_chars(text.data(), text.data() + text.size(), into);
+        return problem == std::errc{} && last == text.data() + text.size();
+    };
+    Saved out;
+    if (word(' ') != "version") return std::nullopt;
+    const auto version = ContentId::parse(word('\n'));
+    if (!version || word(' ') != "entries" || !number(out.entries, '\n')) return std::nullopt;
+    out.version = *version;
+    while (bytes.starts_with("d ") || bytes.starts_with("l ")) {
+        const bool link = word(' ') == "l";
+        Entry entry = directory_entry();
+        if (link) {
+            const auto target = ContentId::parse(word(' '));
+            if (!target) return std::nullopt;
+            entry = {Kind::link, *target, 0, 0, false};
+            if (!number(entry.size, ' ')) return std::nullopt;
+        }
+        std::size_t length = 0;
+        if (!number(length, ' ') || bytes.size() <= length) return std::nullopt;
+        out.names.emplace_hint(out.names.end(), std::string{bytes.substr(0, length)}, std::move(entry));
+        bytes.remove_prefix(length + 1);
+    }
+    if (word('\n') != "files") return std::nullopt;
+    out.cache = decode_cache(bytes);
+    return out;
+}
 
 Result<std::string> encoded(std::string_view name) {
     auto out = encode_name(name);
@@ -220,28 +300,6 @@ Result<Amount> sweep(Storage& storage, Shelf shelf, const std::set<ContentId>& k
     return gone;
 }
 
-// Laid out trees are made again when asked for, and their second names hold contents. Those a branch
-// reads stay as they are.
-Result<void> clear_laid(const Place& place) {
-    const Base area = place.at();
-    const auto there = look(area, "frozen");
-    if (!there) return std::unexpected(there.error());
-    if (there->node != Node::directory) return {};
-    const auto laid = working_laid(place);
-    if (!laid) return std::unexpected(laid.error());
-    const auto read = *laid | std::views::transform(&Laid::name) | std::ranges::to<std::set<std::string>>();
-    const std::lock_guard one {place.history->laying_out()};
-    const auto names = list(area, "frozen");
-    if (!names) return std::unexpected(names.error());
-    for (const auto& [name, _] : *names) {
-        const auto at = "frozen/" + name;
-        if (read.contains(at)) continue;
-        if (auto removed = remove_all(area, at); !removed) return removed;
-        place.history->laid().erase(at);
-    }
-    return {};
-}
-
 Result<Amount> held(Storage& storage, Shelf shelf) {
     const auto all = storage.list(shelf);
     if (!all) return std::unexpected(all.error());
@@ -280,6 +338,25 @@ Result<Amount> files_beneath(kal_dir base, const std::string& at) {
 
 }  // namespace
 
+struct Memo {
+    std::mutex                                                        guard;
+    std::map<std::string, std::shared_ptr<const Remembered>, std::less<>> scopes;
+
+    std::shared_ptr<const Remembered> find(const std::string& scope) {
+        const std::lock_guard held {guard};
+        const auto at = scopes.find(scope);
+        return at == scopes.end() ? nullptr : at->second;
+    }
+    void keep(const std::string& scope, std::shared_ptr<const Remembered> record) {
+        const std::lock_guard held {guard};
+        scopes.insert_or_assign(scope, std::move(record));
+    }
+    void forget(const std::string& scope) {
+        const std::lock_guard held {guard};
+        scopes.erase(scope);
+    }
+};
+
 std::string Scope::under(std::string_view kind, std::string_view name) const {
     return std::format("{}/{}/{}", kind, name_, encode_name(name));
 }
@@ -287,16 +364,14 @@ std::string Scope::under(std::string_view kind, std::string_view name) const {
 // Only a saving: one that cannot be read is made again.
 Cache Scope::known() const {
     const auto kept = place_.history->storage().read("cache/" + name_);
-    return kept && *kept ? decode_cache(**kept) : Cache{};
+    if (!kept || !*kept) return {};
+    auto saved = decode_record(**kept);
+    return saved ? std::move(saved->cache) : Cache{};
 }
 
 Result<Recorded> Scope::record(kal_dir from, std::string label) {
     const std::shared_lock adding {place_.history->adding()};
     History& history = *place_.history;
-    const auto cache_name = "cache/" + name_;
-    // Only a saving: one that cannot be read is made again.
-    const auto kept = history.storage().read(cache_name);
-    const std::string cached = kept && *kept ? **kept : std::string{};
     const Patterns skip {rules_.skip, !volume_has(from, kal::fs::case_sensitive)};
     const Patterns carry {rules_.carry, !volume_has(from, kal::fs::case_sensitive)};
     const Patterns only {rules_.only, false, true};
@@ -311,36 +386,94 @@ Result<Recorded> Scope::record(kal_dir from, std::string label) {
             return Take::record;
         return Take::ignore;
     };
+
+    // What is remembered is of the last record only while the store names that one: another may have recorded since.
     const auto ref  = "recorded/" + name_;
     const auto last = history.head(ref);
     if (!last) return std::unexpected(last.error());
+    const auto doubts = history.doubts();
+    auto was = memo_->find(name_);
+    if (was && (!*last || was->version.id != **last || was->doubts != doubts)) was.reset();
+    Cache earlier;    // of a record that is not the last: it only saves reading
+    if (!was) {
+        const auto kept = history.storage().read("cache/" + name_);
+        auto saved = kept && *kept ? decode_record(**kept) : std::optional<Saved>{};
+        if (saved && *last && saved->version == **last) {
+            auto version = history.version(**last);
+            if (!version) return std::unexpected(version.error());
+            was = std::make_shared<const Remembered>(Remembered{
+                std::move(*version), doubts,
+                {saved->entries, std::make_shared<const Listing>(std::move(saved->names)), std::move(saved->cache)}, {}});
+        } else if (saved) {
+            earlier = std::move(saved->cache);
+        }
+    }
     std::optional<Version> before;
-    if (*last) {
+    if (was) {
+        before = was->version;
+    } else if (*last) {
         auto version = history.version(**last);
         if (!version) return std::unexpected(version.error());
         before = std::move(*version);
     }
-    const auto as_before = [&](const Listing& listing) {
-        const auto tree = trees_of(listing, [](const Tree& made) -> Result<ContentId> { return made.id(); });
-        return before && tree && *tree == before->tree;
+    // The names of the last version and the trees of its directories: wanted only where something differs.
+    std::shared_ptr<const Listing> names;
+    Directories trees;
+    const auto previous = [&]() -> Result<const Listing*> {
+        if (names || !before) return names.get();
+        if (was && !was->trees.empty()) {
+            names = was->known.names;
+            trees = was->trees;
+            return names.get();
+        }
+        auto listing = history.listing(before->tree, &trees);
+        if (!listing) return std::unexpected(listing.error());
+        names = std::make_shared<const Listing>(std::move(*listing));
+        return names.get();
     };
-    auto taken = snapshot(history, from, choose, decode_cache(cached), {.known = as_before});
+    const auto as_before = [&](const Listing& listing) {
+        const auto had = previous();
+        return had && *had && listing == **had;
+    };
+    auto taken = snapshot(history, from, choose, was ? was->known.cache : earlier,
+                          {.known = as_before, .before = was ? &was->known : nullptr});
     if (!taken) return std::unexpected(taken.error());
-    const auto tree = history.put_listing(taken->listing);
-    if (!tree) return std::unexpected(tree.error());
+    if (taken->unchanged) {
+        Recorded out {was->version, std::move(taken->notes)};
+        memo_->keep(name_, std::move(was));
+        return out;
+    }
+
+    const auto had = previous();
+    if (!had) return std::unexpected(had.error());
+    const Listing none;
+    const auto changed = differing(*had ? **had : none, taken->listing);
     std::optional<Version> version;
-    if (before && before->tree == *tree) version = std::move(before);
-    if (!version) {
-        auto made = history.put_version(*tree, *last ? std::vector{**last} : std::vector<ContentId>{}, std::move(label));
-        if (!made) return std::unexpected(made.error());
-        if (auto moved = history.move(ref, *last, made->id); !moved) return std::unexpected(moved.error());
-        version = std::move(*made);
+    if (before && changed.empty()) {
+        version = before;
+    } else {
+        const auto tree = trees_anew(taken->listing, trees, changed, [&history](const Tree& made) {
+            ++history.work().trees;
+            return history.put_tree(made);
+        });
+        if (!tree) return std::unexpected(tree.error());
+        if (before && before->tree == *tree) version = before;
+        if (!version) {
+            auto made = history.put_version(*tree, *last ? std::vector{**last} : std::vector<ContentId>{}, std::move(label));
+            if (!made) return std::unexpected(made.error());
+            if (auto moved = history.move(ref, *last, made->id); !moved) return std::unexpected(moved.error());
+            version = std::move(*made);
+        }
     }
     if (auto settled = history.storage().settle(); !settled) return std::unexpected(settled.error());
-    const auto next = encode_cache(taken->cache);
-    if (next != cached) {
-        if (auto saved = history.storage().note(cache_name, next); !saved) return std::unexpected(saved.error());
+    const auto listing = std::make_shared<const Listing>(std::move(taken->listing));
+    if (!was || was->version.id != version->id || !changed.empty() || was->known.cache != taken->cache) {
+        ++history.work().records;
+        if (auto saved = history.storage().note("cache/" + name_, encode_record(version->id, *listing, taken->cache)); !saved)
+            return std::unexpected(saved.error());
     }
+    memo_->keep(name_, std::make_shared<const Remembered>(Remembered{
+                           *version, doubts, {listing->size(), listing, std::move(taken->cache)}, std::move(trees)}));
     return Recorded{std::move(*version), std::move(taken->notes)};
 }
 
@@ -394,7 +527,7 @@ Result<WrittenBack> Scope::write_back(const Version& version, WorkingDirectory& 
 
 Result<Directory> Scope::freeze(const Version& version) {
     const std::shared_lock adding {place_.history->adding()};
-    return xfs::freeze(place_, version, filter_);
+    return xfs::freeze(place_, name_, version, filter_);
 }
 
 Result<Version> Scope::version(const ContentId& id) { return place_.history->version(id); }
@@ -496,6 +629,7 @@ Result<Store> Store::with(std::shared_ptr<Storage> storage, kal_dir area) {
     if (!held) return std::unexpected(held.error());
     Store store;
     store.place_ = {std::make_shared<History>(std::move(storage)), std::make_shared<const Directory>(std::move(*held))};
+    store.memo_ = std::make_shared<Memo>();
     return store;
 }
 
@@ -507,6 +641,7 @@ Result<Scope> Store::scope(std::string_view name, const Rules& rules, Filter fil
     scope.name_  = *part;
     scope.rules_  = rules;
     scope.filter_ = std::move(filter);
+    scope.memo_   = memo_;
     // How much to keep is wanted when nobody has the scope in hand.
     const auto keep = std::to_string(rules.keep);
     const auto kept = place_.history->storage().read("rules/" + *part);
@@ -543,9 +678,11 @@ Result<bool> Store::forget(std::string_view scope) {
     if (!part) return std::unexpected(part.error());
     Storage& storage = place_.history->storage();
     std::vector<std::string> going {"cache/" + *part, "rules/" + *part};
-    auto writings = storage.names("writing/" + *part);
-    if (!writings) return std::unexpected(writings.error());
-    going.append_range(std::move(*writings));
+    for (const auto* kind : {"writing/", "laid/"}) {
+        auto names = storage.names(kind + *part);
+        if (!names) return std::unexpected(names.error());
+        going.append_range(std::move(*names));
+    }
     for (const auto root : kRoots) {
         const auto names = storage.names(root);
         if (!names) return std::unexpected(names.error());
@@ -557,15 +694,57 @@ Result<bool> Store::forget(std::string_view scope) {
     }
     for (const auto& name : going)
         if (auto gone = storage.erase(name); !gone) return std::unexpected(gone.error());
+    memo_->forget(*part);
     return true;
 }
 
-Result<Collected> Store::collect() {
+namespace {
+
+// The laid out versions of a store's, with what becomes of them.
+Result<std::vector<LaidOut>> stock(const Place& place, const Keeping& keeping) {
+    const auto laid = working_laid(place);
+    if (!laid) return std::unexpected(laid.error());
+    const auto read = *laid | std::views::transform(&Laid::name) | std::ranges::to<std::set<std::string>>();
+    return laid_out(*place.history, place.at(), read, keeping);
+}
+
+// What the laid out versions that stay were made from, so that the next one can be told from them. One whose history
+// is not all there does not stay, nor what stands on it.
+void mark_kept(History& history, std::vector<LaidOut>& all, Marks& marks) {
+    std::set<std::string> lost;
+    for (auto& entry : all) {
+        if (!entry.stays || entry.in_use) continue;
+        Marks one;
+        if (!mark_tree(history, entry.tree, one)) {
+            entry.stays = false;
+            lost.insert(entry.name);
+            continue;
+        }
+        marks.trees.merge(one.trees);
+        marks.contents.merge(one.contents);
+    }
+    for (auto& entry : all) {
+        const auto base = base_of(entry.name);
+        if (base && !entry.in_use && lost.contains(*base)) entry.stays = false;
+    }
+}
+
+}  // namespace
+
+Result<std::vector<LaidOut>> Store::laid_out(const Keeping& keeping) {
+    const std::unique_lock alone {place_.history->adding()};
+    auto all = stock(place_, keeping);
+    if (!all) return std::unexpected(all.error());
+    for (auto& entry : *all) entry.scope = decode_name(entry.scope);
+    return all;
+}
+
+Result<Collected> Store::collect(const Keeping& keeping) {
     const std::unique_lock alone {place_.history->adding()};
     // Everything is marked before anything goes, from what the storage holds and nothing remembered: a
     // history that cannot be read loses nothing.
     place_.history->forget();
-    const auto marks = marks_of(place_);
+    auto marks = marks_of(place_);
     if (!marks) return std::unexpected(marks.error());
     // What is wanted and missing is damage, and damage is said before anything goes.
     for (const auto& id : marks->contents) {
@@ -573,7 +752,12 @@ Result<Collected> Store::collect() {
         if (!there) return std::unexpected(there.error());
         if (!*there) return fail(Cause::damaged, "the store lacks " + id.text() + ": nothing was removed");
     }
-    if (auto cleared = clear_laid(place_); !cleared) return std::unexpected(cleared.error());
+    // Laid out trees are made again when asked for, and their second names hold contents. Those a branch reads stay,
+    // and those the caller has kept.
+    auto laid = stock(place_, keeping);
+    if (!laid) return std::unexpected(laid.error());
+    mark_kept(*place_.history, *laid, *marks);
+    if (auto cleared = clear_laid(*place_.history, place_.at(), *laid); !cleared) return std::unexpected(cleared.error());
     Storage& storage = place_.history->storage();
     Collected out;
     // What names goes before what is named.
@@ -587,6 +771,11 @@ Result<Collected> Store::collect() {
     }
     if (auto compacted = storage.compact(); !compacted) return std::unexpected(compacted.error());
     return out;
+}
+
+Work Store::work() const {
+    const Counted& done = place_.history->work();
+    return {done.read, done.asked, done.trees, done.records, done.placed};
 }
 
 Result<Usage> Store::usage() {

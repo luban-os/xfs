@@ -18,7 +18,7 @@ enum : std::uint32_t {
     kCreate = 35, kBatchForget = 42, kRename2 = 45
 };
 constexpr int kIsDirectory = 21;
-constexpr int kNoEntry = 2, kBadHandle = 9, kExists = 17, kNotDirectory = 20, kInvalid = 22, kNotEmpty = 39,
+constexpr int kStale = 116, kNoEntry = 2, kBadHandle = 9, kExists = 17, kAcrossVolumes = 18, kNotDirectory = 20, kInvalid = 22, kNotEmpty = 39,
               kReadOnly = 30, kNameTooLong = 36, kLoop = 40, kNoSystem = 38, kPermission = 1;
 constexpr std::uint64_t kRoot = 1;
 // What a client offers in INIT: to go on without a handle for a file, and for a directory.
@@ -143,9 +143,9 @@ struct Guest {
         const auto answer = ask(kCreate, parent, body);
         return {entry_of(answer), get64(answer.body, 128)};
     }
-    Entry mkdir(std::uint64_t parent, std::string_view name) {
+    Entry mkdir(std::uint64_t parent, std::string_view name, std::uint32_t mode = 0755) {
         std::string body;
-        u32(body, 0755), u32(body, 0);
+        u32(body, mode), u32(body, 0);
         return entry_of(ask(kMkdir, parent, body + named(name)));
     }
     int remove(std::uint32_t opcode, std::uint64_t parent, std::string_view name) {
@@ -271,6 +271,14 @@ UTest Xfs__ADirectoryIsReadAndWrittenThroughRequests{"Xfs.ADirectoryIsReadAndWri
     expect(eq(get32(guest.setattr(file.node, 1, 0, 0, 0100644).body, 76), plain));
     expect(eq(guest.setattr(file.node, 2).error, 0)) << "the owner it already has";
 
+    // For its owner alone, as it was made or said: a key, a database's directory. It holds by any name and until something else is said.
+    const auto key = guest.create(made.node, "key", 1, 0100600).first, home = guest.mkdir(made.node, "home", 0700);
+    expect(eq(key.mode, plain & ~077u) && eq(home.mode, 040700u));
+    expect(eq(guest.rename(made.node, "key", home.node, "id"), 0) && eq(guest.lookup(home.node, "id").mode, plain & ~077u));
+    expect(eq(get32(guest.setattr(key.node, 1, 0, 0, 0100644).body, 76), plain));
+    expect(eq(get32(guest.setattr(key.node, 1, 0, 0, 0100400).body, 76), plain & ~077u));
+    expect(eq(guest.remove(kUnlink, home.node, "id"), 0) && eq(guest.remove(kRmdir, made.node, "home"), 0));
+
     // Names moved and removed.
     expect(eq(guest.rename(made.node, "new", kRoot, "moved"), 0));
     expect(there(shared.get(), "moved") && !there(shared.get(), "out/new"));
@@ -284,6 +292,20 @@ UTest Xfs__ADirectoryIsReadAndWrittenThroughRequests{"Xfs.ADirectoryIsReadAndWri
     expect(eq(guest.remove(kUnlink, kRoot, "moved"), 0));
     expect(eq(guest.getattr(file.node).error, kNoEntry));
     expect(!there(shared.get(), "moved"));
+
+    // The name of a directory holds for a second, and of nothing else: whoever is beside this client changes both.
+    write(shared.get(), "beside/one", "first");
+    const auto beside = guest.lookup(kRoot, "beside");
+    const auto one    = guest.lookup(beside.node, "one");
+    expect(eq(beside.valid, std::uint64_t{1}) && eq(one.valid, std::uint64_t{0}) && eq(get64(guest.getattr(beside.node).body, 0), std::uint64_t{0}));
+    remove(shared.get(), "beside");
+    expect(eq(guest.getattr(beside.node).error, kNoEntry) && eq(guest.lookup(beside.node, "one").error, kNoEntry));
+    write(shared.get(), "beside/one", "of another");
+    expect(guest.content(guest.lookup(beside.node, "one").node) == std::string{"of another"}) << "what has the name now";
+    remove(shared.get(), "beside");
+    write(shared.get(), "beside", "a file");
+    expect(eq(guest.getattr(beside.node).error, kStale) && eq(guest.lookup(beside.node, "one").error, kNotDirectory));
+    expect(guest.content(guest.lookup(kRoot, "beside").node) == std::string{"a file"});
 
     if (can_link(shared.get())) {
         const auto link = entry_of(guest.ask(kSymlink, kRoot, named("to") + named("out/kept/note")));
@@ -673,4 +695,191 @@ UTest Xfs__DirectoriesAnyDepthAreServed{"Xfs.DirectoriesAnyDepthAreServed", tag{
     expect(guest.content(file.node) == std::string{"deep"});
     expect(eq(guest.rename(at, "leaf", kRoot, "up"), 0));
     expect(guest.content(file.node) == std::string{"deep"});
+}};
+
+E2E Xfs__SeveralDirectoriesAreServedByName{"Xfs.SeveralDirectoriesAreServedByName", tag{"serve"},
+                                           clause{"XFS-SERVE-SEVERAL"}, [] {
+    const auto a = scratch("a"), b = scratch("b");
+    write(a.get(), "docs/one", "of a");
+    write(b.get(), "docs/two", "of b");
+    auto server = serve::Server::several();
+    Guest guest {server};
+    expect(eq(guest.init().error, 0));
+    expect(names_of(guest.list(kRoot)) == std::set<std::string>{".", ".."});
+    expect(server.add("a", a.get()) && server.add("b", b.get()));
+    expect(!server.add("a", b.get()));
+    for (const auto* name : {"", ".", "..", "c/d", "c\\d"}) expect(!server.add(name, a.get())) << name;
+    expect(names_of(guest.list(kRoot)) == std::set<std::string>{".", "..", "a", "b"});
+    expect(eq(guest.getattr(kRoot).error, 0) && eq(guest.ask(kStatfs, kRoot).error, 0));
+    const auto in_a = guest.lookup(kRoot, "a"), in_b = guest.lookup(kRoot, "b");
+    expect(eq(in_a.error, 0) && eq(in_a.mode & 0170000u, 040000u) && in_a.node != in_b.node);
+    expect(eq(guest.lookup(kRoot, "docs").error, kNoEntry));
+    expect(names_of(guest.list(in_a.node)) == std::set<std::string>{".", "..", "docs"});
+    const auto docs_a = guest.lookup(in_a.node, "docs"), docs_b = guest.lookup(in_b.node, "docs");
+    expect(guest.content(guest.lookup(docs_a.node, "one").node) == std::string{"of a"});
+    expect(guest.content(guest.lookup(docs_b.node, "two").node) == std::string{"of b"});
+
+    // What is at the top is the caller's to say.
+    expect(eq(guest.create(kRoot, "new").first.error, kPermission));
+    expect(eq(guest.mkdir(kRoot, "new").error, kPermission));
+    expect(eq(guest.remove(kRmdir, kRoot, "a"), kPermission));
+    expect(eq(guest.rename(kRoot, "a", kRoot, "c"), kPermission));
+    expect(eq(guest.rename(in_a.node, "docs", kRoot, "c"), kPermission));
+    expect(eq(guest.setattr(kRoot, 1, 0, 0, 0777).error, kPermission));
+    expect(there(a.get(), "docs/one"));
+
+    // Within one as in a directory alone; from one into another not at all.
+    const auto [made, handle] = guest.create(docs_a.node, "made");
+    expect(eq(made.error, 0) && eq(guest.write(made.node, handle, 0, "written").error, 0));
+    expect(eq(guest.release(made.node, handle), 0));
+    expect(eq(read(a.get(), "docs/made"), std::string{"written"}));
+    expect(eq(guest.rename(docs_a.node, "made", in_a.node, "moved"), 0) && there(a.get(), "moved"));
+    expect(eq(guest.rename(in_a.node, "moved", in_b.node, "moved"), kAcrossVolumes));
+    std::string body;
+    u64(body, guest.lookup(in_a.node, "moved").node);
+    expect(eq(guest.ask(kLink, in_b.node, body + named("linked")).error, kAcrossVolumes));
+    expect(there(a.get(), "moved") && !there(b.get(), "moved") && !there(b.get(), "linked"));
+
+    // A server of one directory takes none.
+    serve::Server one {a.get()};
+    expect(!one.add("b", b.get()) && !one.remove("b"));
+}};
+
+E2E Xfs__ADirectoryComesAndGoesWhileServed{"Xfs.ADirectoryComesAndGoesWhileServed", tag{"serve"},
+                                           clause{"XFS-SERVE-SEVERAL"}, [] {
+    const auto b = scratch("b");
+    write(b.get(), "kept", "of b");
+    auto server = serve::Server::several();
+    Guest guest {server};
+    expect(eq(guest.init().error, 0));
+    expect(fatal(server.add("b", b.get())));
+    std::uint64_t old_node = 0, old_handle = 0;
+    const auto in_b = guest.lookup(kRoot, "b");
+    const auto kept = guest.lookup(in_b.node, "kept");
+    const auto [error_b, of_b] = guest.open(kept.node);
+    {
+        const auto a = scratch("a");
+        write(a.get(), "dir/file", "of a");
+        write(a.get(), "dir/removed", "unlinked while open");
+        expect(fatal(server.add("a", a.get())));
+        const auto in_a = guest.lookup(kRoot, "a");
+        const auto dir = guest.lookup(in_a.node, "dir");
+        const auto file = guest.lookup(dir.node, "file");
+        const auto removed = guest.lookup(dir.node, "removed");
+        const auto [error, handle] = guest.open(file.node, 2);
+        const auto [error_r, handle_r] = guest.open(removed.node);
+        expect(eq(error, 0) && eq(error_r, 0) && eq(guest.remove(kUnlink, dir.node, "removed"), 0));
+        expect(guest.read(removed.node, handle_r, 0, 100).body == std::string{"unlinked while open"});
+        std::string opening;
+        u64(opening, 0);
+        const auto listed = get64(guest.ask(kOpendir, dir.node, opening).body, 0);
+        const auto read_dir = [&](std::uint64_t offset) {
+            std::string body;
+            u64(body, listed), u64(body, offset), u32(body, 4096);
+            body.append(20, '\0');
+            return guest.ask(kReaddir, dir.node, body);
+        };
+        expect(eq(read_dir(0).error, 0));
+
+        expect(server.remove("a"));
+        expect(!server.remove("a"));
+        for (const auto node : {in_a.node, dir.node, file.node, removed.node})
+            expect(eq(guest.getattr(node).error, kNoEntry));
+        expect(eq(guest.read(file.node, handle, 0, 100).error, kNoEntry));
+        expect(eq(guest.read(removed.node, handle_r, 0, 100).error, kNoEntry));
+        expect(eq(guest.write(file.node, handle, 0, "late").error, kNoEntry));
+        expect(eq(read_dir(1).error, kNoEntry));
+        expect(eq(guest.lookup(kRoot, "a").error, kNoEntry) && eq(guest.lookup(dir.node, "file").error, kNoEntry));
+        expect(eq(guest.create(dir.node, "late").first.error, kNoEntry));
+        expect(names_of(guest.list(kRoot)) == std::set<std::string>{".", "..", "b"});
+        expect(eq(read(a.get(), "dir/file"), std::string{"of a"}) && !there(a.get(), "dir/late"));
+        old_node = file.node, old_handle = handle;
+        expect(eq(guest.release(removed.node, handle_r), 0));
+        // The rest goes on.
+        expect(guest.read(kept.node, of_b, 0, 100).body == std::string{"of b"});
+    }    // the caller has closed it, and removed what was in it
+
+    // The same name again is another directory: what was of the old one stays an error.
+    const auto again = scratch("again");
+    write(again.get(), "dir/file", "of another");
+    expect(fatal(server.add("a", again.get())));
+    const auto in_a = guest.lookup(kRoot, "a");
+    const auto file = guest.lookup(guest.lookup(in_a.node, "dir").node, "file");
+    expect(guest.content(file.node) == std::string{"of another"} && file.node != old_node);
+    expect(eq(guest.read(old_node, old_handle, 0, 100).error, kNoEntry));
+    expect(eq(guest.release(old_node, old_handle), 0));
+    expect(eq(guest.release(kept.node, of_b), 0));
+    expect(server.remove("a") && server.remove("b"));
+    expect(eq(server.files_open(), std::size_t{0}));
+}};
+
+// What is in one of them leads out neither to another nor beside what was added.
+E2E Xfs__NothingLeadsFromOneDirectoryToAnother{"Xfs.NothingLeadsFromOneDirectoryToAnother", tag{"serve"},
+                                               clause{"XFS-SERVE-BOUNDS"}, [] {
+    const auto both = scratch("both");
+    write(both.get(), "a/own", "of a");
+    write(both.get(), "b/secret", "of b");
+    write(both.get(), "beside", "not served");
+    const auto a = open(both.get(), "a"), b = open(both.get(), "b");
+    auto server = serve::Server::several();
+    Guest guest {server};
+    expect(eq(guest.init().error, 0));
+    expect(server.add("a", a.get()) && server.add("b", b.get()));
+    const auto in_a = guest.lookup(kRoot, "a");
+    for (const auto* name : {"..", "../b", "../beside", "/", "b/secret"}) {
+        expect(guest.lookup(in_a.node, name).error != 0) << name;
+        expect(guest.lookup(kRoot, name).error != 0) << name;
+    }
+    if (!can_link(a.get())) return;
+    make_link(a.get(), "across", "../b");
+    // The link is what it is, and nothing is reached through it: a client resolves it itself.
+    const auto across = guest.lookup(in_a.node, "across");
+    expect(eq(across.mode & 0170000u, 0120000u));
+    expect(eq(guest.lookup(across.node, "secret").error, kNotDirectory));
+    expect(eq(guest.open(across.node).first, kLoop));
+}};
+
+// Directories are added and removed while requests are answered on other threads.
+E2E Xfs__DirectoriesChangeWhileRequestsAreAnswered{"Xfs.DirectoriesChangeWhileRequestsAreAnswered", tag{"serve"},
+                                                   clause{"XFS-SERVE-SEVERAL"}, [] {
+    const auto stays = scratch("stays"), goes = scratch("goes");
+    write(stays.get(), "d/e/f", "stays");
+    write(goes.get(), "d/e/f", "goes");
+    auto server = serve::Server::several();
+    expect(fatal(server.add("stays", stays.get()) && server.add("goes", goes.get())));
+    Guest first {server};
+    expect(eq(first.init().error, 0));
+    std::atomic<bool> done {false};
+    std::atomic<int> wrong {0}, seen {0};
+    const auto reader = [&](const std::string& name, bool may_be_gone) {
+        Guest guest {server, 1'000'000};
+        const auto fine = [&](int error) { return error == 0 || (may_be_gone && error == kNoEntry); };
+        for (int turn = 0; turn < 200 || !done; ++turn) {
+            std::uint64_t node = kRoot;
+            for (const auto* part : {name.c_str(), "d", "e", "f"}) {
+                const auto found = guest.lookup(node, part);
+                if (!fine(found.error)) ++wrong;
+                if (found.error) { node = 0; break; }
+                node = found.node;
+            }
+            if (node == 0) continue;
+            const auto [error, handle] = guest.open(node);
+            if (!fine(error)) ++wrong;
+            if (error) continue;
+            const auto answer = guest.read(node, handle, 0, 100);
+            if (!fine(answer.error) || (!answer.error && answer.body != name)) ++wrong;
+            ++seen;
+            guest.release(node, handle);
+        }
+    };
+    {
+        std::jthread one {reader, "stays", false}, two {reader, "goes", true};
+        for (int i = 0; i < 300; ++i) {
+            if (!server.remove("goes")) ++wrong;
+            if (!server.add("goes", goes.get())) ++wrong;
+            std::this_thread::yield();
+        }
+        done = true;
+    }
+    expect(eq(wrong.load(), 0) && seen.load() > 0);
 }};

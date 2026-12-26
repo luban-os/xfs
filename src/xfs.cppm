@@ -12,6 +12,7 @@ export import luban.xfs.pack;         // small objects, many to a file
 export import luban.xfs.disk;         // a history in a directory
 export import luban.xfs.history;      // versions and branches
 export import luban.xfs.record;       // a directory taken as data
+export import luban.xfs.laid;         // a version laid out to be read
 export import luban.xfs.work;         // a branch being worked on
 export import luban.xfs.merge;        // two versions made one
 export import luban.xfs.writeback;    // a version written into a directory

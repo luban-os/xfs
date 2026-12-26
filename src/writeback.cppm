@@ -202,6 +202,25 @@ Result<void> set_aside(kal_dir to, const std::string& path, kal_dir staging, con
     return fail(Cause::moved, path + " changed while the directory was being written: record it again and merge");
 }
 
+// Who may use a file is its system's to know and is not in a version. One that takes the place of another is made to be used by whoever
+// could use that one, where the volume carries it over (openkal 0.27.6, by the numbers of its positions: this is built with an earlier one
+// as well): it takes a second name of the old file, whose first stays for the way back. The name it has then in the writing's own directory.
+constexpr kal_uintptr kKeepsAccess = kal_uintptr{1} << 21, kKeepAccess = kal_uintptr{1} << 1;
+std::string for_the_same(kal_dir staging, const std::string& next, const std::string& old, const Entry& entry) {
+    if (entry.kind != Kind::file || (kal_fs_props(staging) & kKeepsAccess) == 0) return next;
+    const auto was = look(staging, old);
+    if (!was || was->node != Node::file) return next;
+    const auto second = next + "-kept";
+    if (kal_fs_hard_link(staging, old.data(), old.size(), staging, second.data(), second.size()) != kal_ok) return next;
+    if (kal_fs_rename_flags(staging, next.data(), next.size(), staging, second.data(), second.size(), kKeepAccess) != kal_ok) {
+        static_cast<void>(remove_name(staging, second));
+        return next;
+    }
+    // Whether it is started is the version's to say, and came over as well.
+    if (was->executable != entry.executable && volume_has(staging, kal::fs::executable)) static_cast<void>(set_executable(staging, second, entry.executable));
+    return second;
+}
+
 // The names moved out of the way so far, and which each has in the writing's own directory.
 using Aside = std::vector<std::pair<std::string, std::string>>;
 std::string aside_name(std::size_t n) { return std::format("old-{}", n); }
@@ -262,13 +281,16 @@ Result<void> apply(History& history, kal_dir to, kal_dir staging, const Plan& p,
         out.written.push_back(path);
     }
     for (std::size_t i = 0; i < p.place.size(); ++i) {
-        if (replaced.contains(p.place[i]))
+        auto from = std::format("{}{}", kNew, i);
+        if (const auto old = replaced.find(p.place[i]); old != replaced.end()) {
             if (auto moved = move_aside(p.place[i]); !moved) return moved;
+            from = for_the_same(staging, from, aside_name(old->second), target.at(p.place[i]));
+        }
         const auto there = look(to, p.place[i]);
         if (!there) return std::unexpected(there.error());
         if (there->node != Node::absent)
             return fail(Cause::moved, p.place[i] + " appeared while the directory was being written");
-        if (auto put = rename_name(staging, std::format("{}{}", kNew, i), to, p.place[i]); !put) return put;
+        if (auto put = rename_name(staging, from, to, p.place[i]); !put) return put;
         out.written.push_back(p.place[i]);
     }
     for (const auto& path : p.time) {

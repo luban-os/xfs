@@ -34,6 +34,32 @@ std::string decode_name(std::string_view part);
 // The trees of a listing, the innermost first, each handed to `keep`; the name of the outermost.
 Result<ContentId> trees_of(const Listing& listing, const std::function<Result<ContentId>(const Tree&)>& keep);
 
+// The tree of each directory of a listing, by its path; "" is the outermost.
+using Directories = std::map<std::string, ContentId, std::less<>>;
+
+// The paths two listings say different things of, in order.
+std::vector<std::string> differing(const Listing& before, const Listing& after);
+
+// As trees_of, but `trees` holds those of an earlier listing, which differs from this one at `changed` and nowhere else:
+// only the directories on the way to what changed are made again, and `trees` is of this listing afterwards.
+Result<ContentId> trees_anew(const Listing& listing, Directories& trees, std::span<const std::string> changed,
+                             const std::function<Result<ContentId>(const Tree&)>& keep);
+
+// What a history has done beyond looking, since it was opened: what costs, counted where it is done.
+struct Work {
+    std::uint64_t read { 0 };       // files of a recorded directory whose contents were read
+    std::uint64_t asked { 0 };      // times the store was asked whether it holds the contents of such a file
+    std::uint64_t trees { 0 };      // trees of directories made
+    std::uint64_t records { 0 };    // records of a directory written
+    std::uint64_t placed { 0 };     // files written or given a second name where a version is laid out
+    bool operator==(const Work&) const = default;
+};
+
+// The same, as it is counted by several threads at once.
+struct Counted {
+    std::atomic<std::uint64_t> read { 0 }, asked { 0 }, trees { 0 }, records { 0 }, placed { 0 };
+};
+
 class History {
 public:
     explicit History(std::shared_ptr<Storage> storage) : storage_(std::move(storage)) {}
@@ -41,7 +67,8 @@ public:
 
     Result<std::shared_ptr<const Tree>> tree(const ContentId& id);
     Result<ContentId> put_tree(const Tree& tree);
-    Result<Listing> listing(const ContentId& tree);        // an id that names nothing: an empty one
+    // An id that names nothing: an empty one. `trees`: given the tree of each directory, as trees_anew takes them.
+    Result<Listing> listing(const ContentId& tree, Directories* trees = nullptr);
     // Writes the trees of a listing, the innermost first, and names the outermost.
     Result<ContentId> put_listing(const Listing& listing);
 
@@ -58,6 +85,11 @@ public:
     // Fails when `name` does not hold `from` (nothing: it is not there). `to` nothing: it is removed.
     Result<void> move(std::string_view name, const std::optional<ContentId>& from, const std::optional<ContentId>& to);
     void forget();                                          // after something was removed
+    Counted& work() { return work_; }
+    // Something the store was said to hold could not be had as it was written. Whatever was remembered of a directory
+    // to spare asking is no longer relied on.
+    void doubt();
+    std::uint64_t doubts() const { return doubts_; }
 
     // What adds to the history holds `adding` shared, from the first thing it puts to the name that
     // keeps it; what removes holds it alone, so that nothing put and not yet named is taken for unused.
@@ -68,6 +100,9 @@ public:
     // For a tree and what of it was asked for, the name it was laid out under: so that nothing of it has to
     // be read to find it again. Under laying_out().
     std::map<std::string, std::string>& laid_as() { return laid_as_; }
+    // The layers held open, the last used first: while one is held no other program can open it. Under laying_out().
+    std::list<std::pair<std::string, std::shared_ptr<const Directory>>>& layers() { return layers_; }
+    bool& layers_refused() { return layers_refused_; }    // the system takes no layer here; under laying_out()
 
 private:
     std::shared_ptr<Storage>                         storage_;
@@ -78,6 +113,10 @@ private:
     std::mutex                                       laying_out_;
     std::set<std::string>                            laid_;
     std::map<std::string, std::string>               laid_as_;
+    std::list<std::pair<std::string, std::shared_ptr<const Directory>>> layers_;
+    bool                                             layers_refused_ { false };
+    Counted                                          work_;
+    std::atomic<std::uint64_t>                       doubts_ { 0 };
 };
 
 }  // namespace luban::xfs
@@ -138,14 +177,16 @@ std::optional<Version> decode_version(std::string_view bytes) {
 // Passes the bytes on and, at their end, says when they are not what was asked for.
 class Checked final : public Source {
 public:
-    Checked(std::unique_ptr<Source> from, Storage& storage, Shelf shelf, ContentId id)
-        : from_(std::move(from)), storage_(storage), shelf_(shelf), id_(std::move(id)) {}
+    // `damaged` is told when what was read is not what was asked for.
+    Checked(std::unique_ptr<Source> from, Storage& storage, Shelf shelf, ContentId id, std::function<void()> damaged)
+        : from_(std::move(from)), storage_(storage), shelf_(shelf), id_(std::move(id)), damaged_(std::move(damaged)) {}
     Result<std::size_t> read(std::span<std::byte> into) override {
         auto n = from_->read(into);
         if (!n) return n;
         hash_.update(into.first(*n));
         if (*n == 0 && !into.empty() && hash_.finish() != id_) {
             storage_.distrust(shelf_, id_);
+            damaged_();
             return fail(Cause::damaged, "the store does not hold what was written as " + id_.text());
         }
         return n;
@@ -156,6 +197,7 @@ private:
     Storage&                storage_;
     Shelf                   shelf_;
     ContentId               id_;
+    std::function<void()>   damaged_;
     ContentHash             hash_;
 };
 
@@ -176,10 +218,14 @@ Error unread(const ContentId& id, const Error& why) {
     return {Cause::damaged, "the store lacks " + id.text() + ": " + why.what};
 }
 
-Result<std::string> record_of(Storage& storage, Shelf shelf, const ContentId& id) {
+Result<std::string> record_of(Storage& storage, Shelf shelf, const ContentId& id, const std::function<void()>& damaged) {
     auto source = storage.get(shelf, id);
-    if (!source) return std::unexpected(unread(id, source.error()));
-    Checked checked {std::move(*source), storage, shelf, id};
+    if (!source) {
+        const auto why = unread(id, source.error());
+        if (why.cause == Cause::damaged) damaged();
+        return std::unexpected(why);
+    }
+    Checked checked {std::move(*source), storage, shelf, id, damaged};
     return all_of(checked);
 }
 
@@ -222,7 +268,7 @@ Result<std::shared_ptr<const Tree>> History::tree(const ContentId& id) {
         const std::lock_guard guard {lock_};
         if (const auto at = trees_.find(id); at != trees_.end()) return at->second;
     }
-    const auto bytes = record_of(*storage_, Shelf::trees, id);
+    const auto bytes = record_of(*storage_, Shelf::trees, id, [this] { doubt(); });
     if (!bytes) return std::unexpected(bytes.error());
     auto decoded = Tree::decode(*bytes);
     if (!decoded) return fail(Cause::damaged, std::format("the tree {}: {}", id.text(), decoded.error()));
@@ -249,8 +295,9 @@ Result<ContentId> History::put_tree(const Tree& tree) {
     return stored->id;
 }
 
-Result<Listing> History::listing(const ContentId& root) {
+Result<Listing> History::listing(const ContentId& root, Directories* trees) {
     Listing out;
+    if (trees) *trees = {{"", root}};
     std::vector<std::pair<std::string, ContentId>> todo {{"", root}};
     while (!todo.empty()) {
         const auto [prefix, id] = std::move(todo.back());
@@ -261,6 +308,7 @@ Result<Listing> History::listing(const ContentId& root) {
             auto path = prefix + name;
             if (entry.kind == Kind::directory) {
                 todo.emplace_back(path + "/", entry.content);
+                if (trees) trees->emplace(path, entry.content);
                 out.emplace(std::move(path), directory_entry());
             } else {
                 out.emplace(std::move(path), entry);
@@ -295,8 +343,78 @@ Result<ContentId> trees_of(const Listing& listing, const std::function<Result<Co
     return keep(trees[""]);
 }
 
+std::vector<std::string> differing(const Listing& before, const Listing& after) {
+    std::vector<std::string> out;
+    auto a = before.begin();
+    auto b = after.begin();
+    while (a != before.end() || b != after.end()) {
+        const int order = a == before.end() ? 1 : b == after.end() ? -1 : a->first.compare(b->first);
+        if (order < 0) {
+            out.push_back((a++)->first);
+        } else if (order > 0) {
+            out.push_back((b++)->first);
+        } else {
+            if (a->second != b->second) out.push_back(a->first);
+            ++a, ++b;
+        }
+    }
+    return out;
+}
+
+namespace {
+
+// The names directly in a directory of a listing, with the trees of those that are directories.
+Result<Tree> tree_of(const Listing& listing, const Directories& trees, const std::string& directory) {
+    Tree out;
+    const std::string prefix = directory.empty() ? std::string{} : directory + "/";
+    for (auto at = listing.lower_bound(prefix); at != listing.end() && at->first.starts_with(prefix);) {
+        const std::string_view rest = std::string_view{at->first}.substr(prefix.size());
+        if (const auto slash = rest.find('/'); slash != rest.npos) {
+            // Beneath a directory in this one: past all of it. `0` is the byte after `/`.
+            at = listing.lower_bound(prefix + std::string{rest.substr(0, slash)} + "0");
+            continue;
+        }
+        Entry named = at->second;
+        if (named.kind == Kind::directory) {
+            const auto made = trees.find(at->first);
+            if (made == trees.end()) return fail(Cause::damaged, "a tree is missing of " + at->first);
+            named.content = made->second;
+        }
+        if (!out.add(std::string{rest}, std::move(named)))
+            return fail(Cause::invalid, "not a name a version can hold: " + at->first);
+        ++at;
+    }
+    return out;
+}
+
+}  // namespace
+
+Result<ContentId> trees_anew(const Listing& listing, Directories& trees, std::span<const std::string> changed,
+                             const std::function<Result<ContentId>(const Tree&)>& keep) {
+    const auto is_directory = [&listing](const std::string& path) {
+        const auto at = listing.find(path);
+        return at != listing.end() && at->second.kind == Kind::directory;
+    };
+    std::set<std::string> again {""};
+    for (const auto& path : changed) {
+        for (auto end = path.find('/'); end != path.npos; end = path.find('/', end + 1)) again.insert(path.substr(0, end));
+        if (is_directory(path)) again.insert(path);
+        else trees.erase(path);
+    }
+    // A directory is named before all beneath it: from the end, each is made after what it holds.
+    for (const auto& directory : std::views::reverse(again)) {
+        if (!directory.empty() && !is_directory(directory)) continue;
+        const auto made = tree_of(listing, trees, directory);
+        if (!made) return std::unexpected(made.error());
+        const auto id = keep(*made);
+        if (!id) return std::unexpected(id.error());
+        trees.insert_or_assign(directory, *id);
+    }
+    return trees.at("");
+}
+
 Result<Version> History::version(const ContentId& id) {
-    const auto bytes = record_of(*storage_, Shelf::versions, id);
+    const auto bytes = record_of(*storage_, Shelf::versions, id, [this] { doubt(); });
     if (!bytes) return std::unexpected(bytes.error());
     auto decoded = decode_version(*bytes);
     if (!decoded) return fail(Cause::damaged, "not a version: " + id.text());
@@ -314,8 +432,20 @@ Result<Version> History::put_version(const ContentId& tree, std::vector<ContentI
 
 Result<std::unique_ptr<Source>> History::content(const ContentId& id) {
     auto source = storage_->get(Shelf::contents, id);
-    if (!source) return std::unexpected(unread(id, source.error()));
-    return std::make_unique<Checked>(std::move(*source), *storage_, Shelf::contents, id);
+    if (!source) {
+        const auto why = unread(id, source.error());
+        if (why.cause == Cause::damaged) doubt();
+        return std::unexpected(why);
+    }
+    return std::make_unique<Checked>(std::move(*source), *storage_, Shelf::contents, id, [this] { doubt(); });
+}
+
+void History::doubt() {
+    ++doubts_;
+    // What another program that opens the store would rely on goes too: the next record reads every file.
+    const auto names = storage_->names("cache");
+    if (!names) return;
+    for (const auto& name : *names) static_cast<void>(storage_->erase(name));
 }
 
 Result<std::string> History::content_bytes(const ContentId& id) {

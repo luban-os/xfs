@@ -110,6 +110,8 @@ bool Patterns::matches(const Pattern& pattern, const std::vector<std::string_vie
 }
 
 bool Patterns::match(std::string_view path) const {
+    // Asked of every name of a directory, and mostly with nothing to match.
+    if (patterns_.empty()) return false;
     const auto parts = parts_of(path);
     const auto one   = [&](const Pattern& pattern) { return matches(pattern, parts); };
     return std::ranges::any_of(patterns_, one) && std::ranges::none_of(but_, one);

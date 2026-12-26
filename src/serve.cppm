@@ -1,6 +1,8 @@
 // luban.xfs.serve: a directory answered to as the FUSE protocol asks. Requests and replies are bytes:
 // whoever carries them -- a device of a virtual machine, a kernel's own connection -- is not known here.
 //
+// Or several directories at once, each under a name at the top of what is served: they come and go while it is served.
+//
 // What is sent is not trusted: every length is checked, a name is one part of a path, and nothing is
 // opened through a link, so that nothing outside the directory given is reached. Nor is who else writes in
 // the directory: a directory is opened from the one above it (luban.xfs.names).
@@ -28,6 +30,18 @@ public:
     // `directory` stays the caller's and must outlive the server.
     explicit Server(kal_dir directory, const Options& options = {});
 
+    // A server of several directories: its top holds those added to it, by their names, and nothing else, and nothing
+    // is made, removed or renamed there. Nothing is moved or linked from one into another. What `unchanging` says is
+    // said of what each holds, not of the top.
+    static Server several(const Options& options = {});
+    // `name`: one part of a path that nothing added has. `directory` stays the caller's, until it is removed. False,
+    // and nothing is added, otherwise, or where the server is of one directory.
+    bool add(std::string_view name, kal_dir directory);
+    // What was open in it answers an error from then on, the rest goes on. When this returns the server no longer
+    // reaches into the directory by any name, and the caller may close it; a read or write under way ends by itself.
+    // False where nothing has the name. What a client has cached of it is the client's.
+    bool remove(std::string_view name);
+
     // Answers one request given as the pieces it arrived in, into the pieces there is room in.
     // Returns the length of the reply; zero when the request has none. Callable from several threads
     // at once.
@@ -37,6 +51,7 @@ public:
     std::size_t files_open() const;    // held between requests, for what watches
 
 private:
+    Server() = default;
     struct State;
     std::shared_ptr<State> state_;
 };
@@ -62,8 +77,8 @@ enum Op : std::uint32_t {
 
 enum Errno : int {
     e_perm = 1, e_noent = 2, e_io = 5, e_badf = 9, e_again = 11, e_nomem = 12, e_acces = 13, e_busy = 16,
-    e_exist = 17, e_notdir = 20, e_isdir = 21, e_inval = 22, e_nfile = 23, e_notty = 25, e_nospc = 28, e_rofs = 30,
-    e_nametoolong = 36, e_nosys = 38, e_notempty = 39, e_loop = 40, e_proto = 71, e_opnotsupp = 95
+    e_exist = 17, e_xdev = 18, e_notdir = 20, e_isdir = 21, e_inval = 22, e_nfile = 23, e_notty = 25, e_nospc = 28, e_rofs = 30,
+    e_nametoolong = 36, e_nosys = 38, e_notempty = 39, e_loop = 40, e_proto = 71, e_opnotsupp = 95, e_stale = 116
 };
 
 struct InHeader {
@@ -195,6 +210,10 @@ constexpr std::uint32_t kAsyncRead = 1, kBigWrites = 32, kAutoInvalidate = 1u <<
 // The client goes on without a handle when an opening is answered "not done here".
 constexpr std::uint32_t kNoOpenSupport = 1u << 17, kNoOpendirSupport = 1u << 24;
 constexpr std::uint32_t kForGood = 1'000'000'000;    // seconds an unchanging answer holds
+// And the name of a directory in one that changes. A path is walked by the client name by name, and each would be a request. What a
+// directory's node is said to be is asked each time, and answered of what has the name then: a client that has not heard yet that another
+// directory is there, or none, is told by what it asks of it.
+constexpr std::uint32_t kAWhile = 1;
 constexpr std::uint64_t kRoot = 1;
 constexpr std::size_t kNameLimit = 255;
 constexpr std::size_t kHandles = 1 << 20;            // open handles, and files kept for names that went
@@ -409,6 +428,28 @@ struct Listed {
     std::uint32_t type;
 };
 
+// What was made, or said since, to be for its owner alone. No volume is asked for that through openkal, and programs that keep keys or
+// data look whether it is so: it is told back to them for as long as the directory is served.
+class Private {
+public:
+    void said(const kal_node_info& info, std::uint32_t mode) {
+        const auto one = identity_of(info);
+        if (one == Identity{}) return;
+        const std::lock_guard guard {lock_};
+        if ((mode & 077) != 0) all_.erase(one);
+        else if (all_.size() < kPrivate) all_.insert(one);
+    }
+    bool is(const kal_node_info& info) const {
+        const std::lock_guard guard {lock_};
+        return !all_.empty() && all_.contains(identity_of(info));
+    }
+
+private:
+    static constexpr std::size_t kPrivate = 1 << 16;
+    mutable std::mutex lock_;
+    std::set<Identity> all_;
+};
+
 struct Handle {
     std::uint64_t       node { 0 };
     bool                writable { false };
@@ -431,6 +472,7 @@ struct Server::State {
     std::unordered_map<std::uint64_t, Handle>                     handles;
     Recent<Held>                                                  open_files;
     Recent<HeldDirectory>                                         open_directories;
+    Private       owners;
     std::uint64_t next_node { kRoot + 1 };
     std::uint64_t next_handle { 1 };
     std::size_t   pinned { 0 };
@@ -439,6 +481,85 @@ struct Server::State {
     std::atomic<bool> without_opendir { false };
     using Names = std::shared_ptr<const std::vector<Listed>>;
     std::list<std::pair<std::uint64_t, Names>> listings;    // under `table`, the last used first
+    // Of a server of several directories: what its top holds, and when that last changed. Changed only while `names`
+    // and `table` are both held.
+    bool                                              several { false };
+    std::map<std::string, HeldDirectory, std::less<>> shares;
+    std::uint64_t                                     shares_changed { 0 };
+
+    // The top of several directories is no directory of any volume.
+    bool made_up(std::uint64_t id) const { return several && id == kRoot; }
+
+    // The node at the top that a node is under, or the node itself; `kRoot` for the root. Under `table`.
+    std::uint64_t top_of(std::uint64_t id) const {
+        for (std::size_t steps = 0; id != kRoot && steps <= 4096; ++steps) {
+            const auto node = nodes.find(id);
+            if (node == nodes.end()) return kRoot;
+            if (node->second.parent == kRoot) return id;
+            id = node->second.parent;
+        }
+        return kRoot;
+    }
+
+    // The directory given that a node is under: of its volume is asked what it can.
+    kal_dir volume_of(std::uint64_t id) {
+        if (!several) return root;
+        const std::lock_guard guard {table};
+        const auto node = nodes.find(top_of(id));
+        const auto share = node == nodes.end() ? shares.begin() : shares.find(node->second.name);
+        return share == shares.end() ? kal_dir{} : share->second->dir;
+    }
+
+    bool apart(std::uint64_t a, std::uint64_t b) {
+        const std::lock_guard guard {table};
+        return several && top_of(a) != top_of(b);
+    }
+
+    bool add(std::string_view name, kal_dir directory) {
+        const bool one_part = !name.empty() && name != "." && name != ".." && name.size() <= kNameLimit
+                           && name.find('/') == name.npos && name.find('\\') == name.npos && name.find('\0') == name.npos;
+        if (!several || !one_part) return false;
+        kal_node_info info = kal::fs::info_for_caller();
+        const bool known = kal_fs_info(directory, ".", 1, 0, kal::fs::field::identity, &info) == kal_ok;
+        const std::unique_lock walking {names};
+        const std::lock_guard guard {table};
+        const bool added = shares.emplace(std::string{name}, std::make_shared<const OpenedDirectory>(
+                                              directory, known ? identity_of(info) : Identity{}, true)).second;
+        if (added) shares_changed = now();
+        return added;
+    }
+
+    bool remove(std::string_view name) {
+        const std::unique_lock walking {names};    // nothing is on its way through a directory meanwhile
+        const std::lock_guard guard {table};
+        const auto share = shares.find(name);
+        if (share == shares.end()) return false;
+        shares.erase(share);
+        shares_changed = now();
+        const auto known = children.find({kRoot, std::string{name}});
+        if (known == children.end()) return true;
+        const auto top_node = known->second;
+        std::set<std::uint64_t> under;
+        for (const auto& [id, _] : nodes)
+            if (top_of(id) == top_node) under.insert(id);
+        for (const auto id : under) {
+            auto& node = nodes.at(id);
+            node.gone = true;
+            if (node.pinned) node.pinned.reset(), --pinned;
+            open_files.forget(id), open_directories.forget(id);
+            const auto named_ = children.find({node.parent, node.name});
+            if (named_ != children.end() && named_->second == id) children.erase(named_);
+        }
+        listings.remove_if([&](const auto& held) { return under.contains(held.first); });
+        for (auto& [_, open] : handles)
+            if (under.contains(open.node)) open.listing.clear();
+        return true;
+    }
+
+    static std::uint64_t now() {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              std::chrono::system_clock::now().time_since_epoch()).count());
+    }
 
     void reset() {
         const std::lock_guard guard {table};
@@ -477,7 +598,15 @@ struct Server::State {
         if (!way) return {e_noent, {}};
         auto here = top;
         auto left = way->size();
-        for (std::size_t i = 0; options.unchanging && i < way->size(); ++i)
+        if (several) {
+            // The last step of the way is a directory that was added: it is walked from.
+            if (way->empty()) return {e_perm, {}};
+            const std::lock_guard guard {table};
+            const auto share = shares.find(way->back().second);
+            if (share == shares.end()) return {e_noent, {}};
+            here = share->second, --left;
+        }
+        for (std::size_t i = 0; options.unchanging && i < left; ++i)
             if (auto kept = kept_open((*way)[i].first)) {
                 here = std::move(kept), left = i;
                 break;
@@ -513,7 +642,18 @@ struct Server::State {
     // A node and what it is now, by the name it has in the directory it is in.
     Found node_now(std::uint64_t id) {
         Found out {0, top, "."};
-        if (id != kRoot) {
+        if (made_up(id)) return {e_perm};
+        bool shared = false;    // a directory that was added: it is looked at from itself
+        if (several) {
+            const std::lock_guard guard {table};
+            const auto node = nodes.find(id);
+            if (node == nodes.end() || node->second.gone) return {e_noent};
+            shared = node->second.parent == kRoot;
+        }
+        if (shared) {
+            std::tie(out.error, out.in) = directory_of(id);
+            if (out.error) return out;
+        } else if (id != kRoot) {
             std::uint64_t parent = 0;
             {
                 const std::lock_guard guard {table};
@@ -533,6 +673,7 @@ struct Server::State {
         if (!name) return {e_inval};
         if (name->size() > kNameLimit) return {e_nametoolong};
         if (name->empty() || *name == "." || *name == ".." || name->find('/') != name->npos) return {e_inval};
+        if (made_up(parent)) return {e_perm};    // what is at the top is the caller's to say
         auto [error, in] = directory_of(parent);
         if (error) return {error == e_loop ? e_notdir : error};
         if ((error = leads_elsewhere(*in, *name)) != 0) return {error};
@@ -570,6 +711,7 @@ struct Server::State {
         out.mode = info.kind == kal_node_directory ? 040755u
                  : info.kind == kal_node_link      ? 0120777u
                                                    : (run ? 0100755u : 0100644u);
+        if (owners.is(info)) out.mode &= ~077u;
         out.nlink = info.kind == kal_node_directory ? 2 : 1;
         out.uid = options.user, out.gid = options.group, out.blksize = 4096;
         return out;
@@ -597,8 +739,10 @@ struct Server::State {
             }
             ++nodes.at(id).lookups;
         }
-        const std::uint64_t valid = options.unchanging ? kForGood : 0;
-        return with(EntryOut{id, 0, valid, valid, 0, 0, attr_of(info, id)});
+        // What is at the top of several directories may go at any time: it is asked about again.
+        const std::uint64_t valid = options.unchanging && !made_up(parent) ? kForGood : 0;
+        const std::uint64_t named = valid == 0 && info.kind == kal_node_directory && !made_up(parent) ? kAWhile : valid;
+        return with(EntryOut{id, 0, named, valid, 0, 0, attr_of(info, id)});
     }
 
     // --- forgetting ---------------------------------------------------------------------------------
@@ -658,11 +802,12 @@ struct Server::State {
 
     // Before the name of a node goes: what is open on it stays readable through a file kept open.
     int keep_open(std::uint64_t parent, const std::string& name) {
+        const auto volume = volume_of(parent);
         std::uint64_t id = 0;
         {
             const std::lock_guard guard {table};
             // Where what is open keeps its name from going, nothing is held over a removal.
-            if (!kal::fs::has(root, kal::fs::remove_open)) {
+            if (!kal::fs::has(volume, kal::fs::remove_open)) {
                 open_files.clear(), open_directories.clear();
                 return 0;
             }
@@ -724,7 +869,8 @@ struct Server::State {
         if (asked.major > 7) return with(out);    // asked again, in this version
         out.minor = std::min(asked.minor, 31u);
         without_open    = options.unchanging && (asked.flags & kNoOpenSupport) != 0;
-        without_opendir = options.unchanging && (asked.flags & kNoOpendirSupport) != 0;
+        // A client that opens no directory keeps every listing, the top's of several too, which changes.
+        without_opendir = options.unchanging && !several && (asked.flags & kNoOpendirSupport) != 0;
         out.readahead = asked.readahead;
         out.flags = asked.flags
                   & (kAsyncRead | kBigWrites | kParallelDirectories | kMaxPages
@@ -741,6 +887,7 @@ struct Server::State {
     Reply do_lookup(const InHeader& header, In& in) {
         const std::shared_lock guard {names};
         const auto name = in.text(4096);
+        if (made_up(header.node)) return lookup_share(name);
         const auto at = child(header.node, name);
         if (at.error) return fault(at.error);
         kal_node_info info;
@@ -752,10 +899,39 @@ struct Server::State {
         return entry_of(header.node, *name, info);
     }
 
+    Reply lookup_share(const std::optional<std::string>& name) {    // under `names`
+        if (!name) return fault(e_inval);
+        HeldDirectory share;
+        {
+            const std::lock_guard held {table};
+            if (const auto at = shares.find(*name); at != shares.end()) share = at->second;
+        }
+        // Said of no name that it is absent for good: it may be added.
+        if (!share) return fault(e_noent);
+        kal_node_info info;
+        if (const int e = look(share->dir, ".", info)) return fault(errno_of(e));
+        return entry_of(kRoot, *name, info);
+    }
+
+    // The top of several directories: read and entered, and nothing is made there.
+    Attr top_attr() {
+        kal_node_info info = kal::fs::info_for_caller();
+        info.kind = kal_node_directory;
+        info.present = kal::fs::field::modified;
+        {
+            const std::lock_guard held {table};
+            info.modified_ns = shares_changed;
+        }
+        auto out = attr_of(info, kRoot);
+        out.mode = 040555u;
+        return out;
+    }
+
     Reply do_getattr(const InHeader& header, In& in) {
         GetattrIn asked {};
         in.take(asked);
         const std::shared_lock guard {names};
+        if (made_up(header.node)) return with(AttrOut{0, 0, 0, top_attr()});
         kal_node_info info = kal::fs::info_for_caller();
         const auto handle = (asked.flags & 1) ? handle_of(asked.handle, false) : std::nullopt;
         bool removed = false;    // and still open: asked of the file that is held
@@ -772,8 +948,17 @@ struct Server::State {
             const auto now = node_now(header.node);
             if (now.error) return fault(now.error);
             info = now.info;
+            // Something of another kind has the name by now: the client is to ask for the name again.
+            const std::lock_guard held {table};
+            if (const auto node = nodes.find(header.node); header.node != kRoot && node != nodes.end() && node->second.kind != info.kind) return fault(e_stale);
         }
-        const std::uint64_t valid = options.unchanging ? kForGood : 0;
+        bool shared = false;
+        if (several) {
+            const std::lock_guard held {table};
+            const auto node = nodes.find(header.node);
+            shared = node != nodes.end() && node->second.parent == kRoot;
+        }
+        const std::uint64_t valid = options.unchanging && !shared ? kForGood : 0;
         return with(AttrOut{valid, 0, 0, attr_of(info, header.node)});
     }
 
@@ -782,6 +967,7 @@ struct Server::State {
         if (!in.take(asked)) return fault(e_inval);
         if (!writable_allowed()) return fault(e_rofs);
         const std::shared_lock guard {names};
+        if (made_up(header.node)) return fault(e_perm);
         if (((asked.valid & kSetUid) && asked.uid != options.user) || ((asked.valid & kSetGid) && asked.gid != options.group))
             return fault(e_perm);
         if (asked.valid & kSetSize) {
@@ -792,10 +978,11 @@ struct Server::State {
         const auto now = node_now(header.node);
         if (now.error && !(asked.valid & kSetHandle)) return fault(now.error);
         const bool is_link = !now.error && now.info.kind == kal_node_link;
-        if ((asked.valid & kSetMode) && !now.error && now.info.kind == kal_node_file && kal::fs::has(root, kal::fs::executable)) {
+        if ((asked.valid & kSetMode) && !now.error && now.info.kind == kal_node_file && kal::fs::has(now.in->dir, kal::fs::executable)) {
             const int run = (asked.mode & 0111) ? 1 : 0;
             if (const int e = kal_fs_set_executable_at(now.in->dir, now.name.data(), now.name.size(), run)) return fault(errno_of(e));
         }
+        if ((asked.valid & kSetMode) && !now.error) owners.said(now.info, asked.mode);
         if ((asked.valid & (kSetMtime | kSetMtimeNow)) && !is_link) {
             const auto ns = (asked.valid & kSetMtimeNow) ? static_cast<std::uint64_t>(std::chrono::duration_cast<
                                 std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count())
@@ -854,8 +1041,8 @@ struct Server::State {
         return with(OpenOut{handle, options.unchanging ? kKeepCache : 0, 0});
     }
 
-    // Makes a name that is not there: a file, a directory or a link.
-    Reply made(const InHeader& header, const std::optional<std::string>& name,
+    // Makes a name that is not there: a file, a directory or a link. `mode`: whom a new one is for.
+    Reply made(const InHeader& header, const std::optional<std::string>& name, std::optional<std::uint32_t> mode,
                const std::function<int(kal_dir in, const std::string& name)>& make) {
         if (!writable_allowed()) return fault(e_rofs);
         const auto at = child(header.node, name);
@@ -863,6 +1050,7 @@ struct Server::State {
         if (const int e = make(at.in->dir, at.name)) return fault(errno_of(e));
         kal_node_info info;
         if (const int e = look(at.in->dir, at.name, info)) return fault(errno_of(e));
+        if (mode) owners.said(info, *mode);
         return entry_of(header.node, *name, info);
     }
 
@@ -877,7 +1065,7 @@ struct Server::State {
         kal_file file {};
         if (const int e = names::open_file(in, name, flags, &file)) return e;
         kal::fs::close(file);
-        if (there != kal_ok && (mode & 0111) && kal::fs::has(root, kal::fs::executable))
+        if (there != kal_ok && (mode & 0111) && kal::fs::has(in, kal::fs::executable))
             return kal_fs_set_executable_at(in, name.data(), name.size(), 1);
         return kal_ok;
     }
@@ -887,7 +1075,7 @@ struct Server::State {
         if (!in.take(asked)) return fault(e_inval);
         const std::unique_lock guard {names};
         const auto name = in.text(kNameLimit + 1);
-        auto reply = made(header, name, [&](kal_dir in, const std::string& one) {
+        auto reply = made(header, name, asked.mode, [&](kal_dir in, const std::string& one) {
             return create_file(in, one, asked.mode, (asked.flags & 0200) != 0);    // O_EXCL
         });
         if (reply.error) return reply;
@@ -908,21 +1096,21 @@ struct Server::State {
         if (header.opcode == Op::mkdir) {
             MkdirIn asked;
             if (!in.take(asked)) return fault(e_inval);
-            return made(header, in.text(kNameLimit + 1),
+            return made(header, in.text(kNameLimit + 1), asked.mode,
                         [](kal_dir to, const std::string& name) { return kal_fs_mkdir(to, name.data(), name.size()); });
         }
         if (header.opcode == Op::mknod) {
             MknodIn asked;
             if (!in.take(asked)) return fault(e_inval);
             if ((asked.mode & 0170000) != 0100000 && (asked.mode & 0170000) != 0) return fault(e_perm);
-            return made(header, in.text(kNameLimit + 1),
+            return made(header, in.text(kNameLimit + 1), asked.mode,
                         [&](kal_dir to, const std::string& name) { return create_file(to, name, asked.mode, true); });
         }
         const auto name = in.text(kNameLimit + 1);
         const auto target = in.text(4096);
         if (!target || target->empty()) return fault(e_inval);
-        if (!kal::fs::has(root, kal::fs::make_links)) return fault(e_perm);
-        return made(header, name, [&](kal_dir to, const std::string& one) {
+        if (!kal::fs::has(volume_of(header.node), kal::fs::make_links)) return fault(e_perm);
+        return made(header, name, std::nullopt, [&](kal_dir to, const std::string& one) {
             return kal_fs_link_create(to, one.data(), one.size(), target->data(), target->size(), 0);
         });
     }
@@ -932,10 +1120,11 @@ struct Server::State {
         if (!in.take(asked)) return fault(e_inval);
         const std::unique_lock guard {names};
         const auto name = in.text(kNameLimit + 1);
+        if (apart(asked.node, header.node)) return fault(e_xdev);
         const auto from = node_now(asked.node);
         if (from.error) return fault(from.error);
-        if (!kal::fs::has(root, kal::fs::hard_links)) return fault(e_perm);
-        return made(header, name, [&](kal_dir to, const std::string& one) {
+        if (!kal::fs::has(volume_of(header.node), kal::fs::hard_links)) return fault(e_perm);
+        return made(header, name, std::nullopt, [&](kal_dir to, const std::string& one) {
             return kal_fs_hard_link(from.in->dir, from.name.data(), from.name.size(), to, one.data(), one.size());
         });
     }
@@ -975,6 +1164,7 @@ struct Server::State {
         const auto from = child(header.node, a), to = child(asked.directory, b);
         if (from.error) return fault(from.error);
         if (to.error) return fault(to.error);
+        if (apart(header.node, asked.directory)) return fault(e_xdev);
         kal_node_info info;
         if (const int e = look(from.in->dir, from.name, info)) return fault(errno_of(e));
         kal_node_info other;
@@ -1104,15 +1294,25 @@ struct Server::State {
     Reply do_opendir(const InHeader& header) {
         if (without_opendir) return fault(e_nosys);
         const std::shared_lock guard {names};
-        const auto now = node_now(header.node);
-        if (now.error) return fault(now.error);
-        if (now.info.kind != kal_node_directory) return fault(e_notdir);
+        if (!made_up(header.node)) {
+            const auto now = node_now(header.node);
+            if (now.error) return fault(now.error);
+            if (now.info.kind != kal_node_directory) return fault(e_notdir);
+        }
         const auto handle = new_handle(header.node, false, true);
         if (handle == 0) return fault(e_nfile);
-        return with(OpenOut{handle, options.unchanging ? kCacheDirectory | kKeepCache : 0, 0});
+        const bool keep = options.unchanging && !made_up(header.node);
+        return with(OpenOut{handle, keep ? kCacheDirectory | kKeepCache : 0, 0});
     }
 
     int listing_of(std::uint64_t id, std::vector<Listed>& out) {
+        if (made_up(id)) {
+            out = {{".", id, 4}, {"..", id, 4}};
+            const std::lock_guard guard {table};
+            for (const auto& [name, share] : shares)
+                out.push_back({name, share->identity == Identity{} ? ~std::uint64_t{0} : share->identity[1], 4});
+            return 0;
+        }
         const auto [error, held] = directory_of(id);
         if (error) return error == e_loop ? e_notdir : error;
         out = {{".", id, 4}, {"..", id, 4}};
@@ -1211,12 +1411,14 @@ struct Server::State {
         return entries(at->second.listing, asked.offset, room);
     }
 
-    Reply do_statfs() {
+    Reply do_statfs(const InHeader& header) {
         StatfsOut out {};
         out.bsize = out.frsize = 4096;
         out.namelen = kNameLimit;
         kal_u64 total = 0, available = 0;
-        if (kal_fs_capacity(root, &total, &available) == kal_ok) {
+        const std::shared_lock guard {names};
+        const auto volume = volume_of(header.node);    // at the top, of the first there is
+        if ((!several || volume.h != 0) && kal_fs_capacity(volume, &total, &available) == kal_ok) {
             out.blocks = total / 4096;
             out.bfree = out.bavail = available / 4096;
         }
@@ -1251,7 +1453,7 @@ struct Server::State {
             case Op::flush:      return fault(e_nosys);
             case Op::opendir:    return do_opendir(header);
             case Op::readdir:    return do_readdir(header, in, out);
-            case Op::statfs:     return do_statfs();
+            case Op::statfs:     return do_statfs(header);
             case Op::ioctl:      return fault(e_notty);
             case Op::forget: {
                 ForgetIn asked;
@@ -1278,6 +1480,19 @@ Server::Server(kal_dir directory, const Options& options) : state_(std::make_sha
     state_->options = options;
     state_->reset();
 }
+
+Server Server::several(const Options& options) {
+    Server out;
+    out.state_ = std::make_shared<State>();
+    out.state_->options = options;
+    out.state_->several = true;
+    out.state_->reset();
+    return out;
+}
+
+bool Server::add(std::string_view name, kal_dir directory) { return state_->add(name, directory); }
+
+bool Server::remove(std::string_view name) { return state_->remove(name); }
 
 std::size_t Server::files_open() const {
     const std::lock_guard guard {state_->table};

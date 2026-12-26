@@ -27,9 +27,9 @@ namespace {
 constexpr std::string_view kMagic = "luban-xfs-store ";
 constexpr std::array<std::string_view, 3> kShelves {"objects", "trees", "versions"};
 // What a store may hold at its top: a directory with anything else is somebody's own.
-constexpr std::array<std::string_view, 15> kTop {"lock",  "format", "format.new", "objects", "trees", "versions", "scopes",
+constexpr std::array<std::string_view, 16> kTop {"lock",  "format", "format.new", "objects", "trees", "versions", "scopes",
                                                  "kept",  "before", "cache",      "rules",   "tmp",   "work",  "recorded",
-                                                 "packs"};
+                                                 "packs", "laid"};
 constexpr std::string_view kFrozen = "frozen";
 constexpr std::string_view kNew    = ".new";
 

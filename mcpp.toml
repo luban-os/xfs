@@ -2,7 +2,7 @@
 [package]
 namespace   = "luban"
 name        = "xfs"
-version     = "0.1.0"
+version     = "0.2.0"
 description = "The versions of a directory: record, branch, list what changed, merge"
 license     = "Apache-2.0"
 repo        = "https://github.com/luban-os/xfs"
@@ -19,6 +19,11 @@ kind = "lib"
 
 [build]
 sources = ["src/*.cppm"]
+# Only what is ELF leaves a name open that the implementation may not have.
+[target.'cfg(any(os = "openkal", os = "linux"))'.build]
+sources = ["src/optional/named.cppm"]
+[target.'cfg(any(macos, windows))'.build]
+sources = ["src/optional/none.cppm"]
 
 [test]
 programs = "directory"
@@ -39,9 +44,9 @@ mcpplibs.openkal-macos = ">=0.25.3, <0.26.0"
 [target.windows.dependencies]
 mcpplibs.openkal-windows = ">=0.24.1, <0.25.0"
 
-# The images' C library, runner and implementations: the group that holds openkal 0.27.4.
+# The images' C library, runner and implementations: the group that holds openkal 0.27.5.
 [target.'cfg(os = "openkal")']
-platform = "openkal-platform@0.33.14"
+platform = "openkal-platform@0.34.1"
 
 [dev-dependencies]
 mcpplibs.mtest = "0.11.6"
