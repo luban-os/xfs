@@ -286,10 +286,16 @@ E2E Xfs__NamesAreAnyBytesAndDirectoriesAnyDepth{"Xfs.NamesAreAnyBytesAndDirector
     must(work.discard());
 }};
 
-// Random work in a branch against a plain map of what should be there.
+// Random work in a branch against a plain map of what should be there. XFS_RANDOM_SEEDS=<first>-<last>: how much of it.
 E2E Xfs__RandomWorkIsFoundAndKept{"Xfs.RandomWorkIsFoundAndKept", tag{"derive"}, clause{"XFS-CHANGES"}, [] {
+    unsigned from = 1, to = 3;
+    if (const char* said = std::getenv("XFS_RANDOM_SEEDS")) {
+        char* rest = nullptr;
+        from = static_cast<unsigned>(std::strtoul(said, &rest, 10));
+        to   = *rest == '-' ? static_cast<unsigned>(std::strtoul(rest + 1, nullptr, 10)) : from;
+    }
     for (const auto way : ways()) {
-        for (const unsigned seed : {1u, 2u, 3u}) {
+        for (unsigned seed = from; seed <= to; ++seed) {
             std::mt19937 random {seed};
             const auto below = [&](unsigned n) { return random() % n; };
             World w;
@@ -306,7 +312,12 @@ E2E Xfs__RandomWorkIsFoundAndKept{"Xfs.RandomWorkIsFoundAndKept", tag{"derive"},
                 for (auto end = path.find('/'); end != path.npos; end = path.find('/', end + 1))
                     if (const auto parent = path.substr(0, end); there(at, parent) && !is_directory(at, parent))
                         remove(at, parent);
-                switch (below(4)) {
+                switch (below(5)) {
+                    case 4:
+                        // Where a system moves no directory there, nothing is moved.
+                        if (const auto to = some_path(); there(at, path) && !there(at, to) && (!to.contains('/') || is_directory(at, to.substr(0, to.rfind('/')))) && !to.starts_with(path + "/"))
+                            static_cast<void>(kal_fs_rename(at, path.data(), path.size(), at, to.data(), to.size()));
+                        break;
                     case 0: remove(at, path); break;
                     case 1: remove(at, path); make_dirs(at, path); break;
                     default:

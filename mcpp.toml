@@ -19,6 +19,11 @@ kind = "lib"
 
 [build]
 sources = ["src/*.cppm"]
+# Only what is ELF leaves a name open that the implementation may not have.
+[target.'cfg(any(os = "openkal", os = "linux"))'.build]
+sources = ["src/apart/named.cppm"]
+[target.'cfg(any(macos, windows))'.build]
+sources = ["src/apart/none.cppm"]
 
 [test]
 programs = "directory"

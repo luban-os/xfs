@@ -443,6 +443,31 @@ Result<GivenTree> give(History& history, const ContentId& tree, const Filter& fi
 
 }  // namespace
 
+namespace {
+
+// The entries of these names and of all beneath them, in order; of all where nothing is said.
+void of_these(const Listing& listing, const std::optional<std::vector<std::string>>& names, const std::function<void(const std::string&, const Entry&)>& what) {
+    if (!names) {
+        for (const auto& [path, entry] : listing) what(path, entry);
+        return;
+    }
+    for (const auto& name : *names) {
+        if (const auto at = listing.find(name); at != listing.end()) what(at->first, at->second);
+        const auto under = name + "/";
+        for (auto at = listing.lower_bound(under); at != listing.end() && at->first.starts_with(under); ++at) what(at->first, at->second);
+    }
+}
+
+// Whether a path is one of these names or beneath one.
+bool is_of(const std::vector<std::string>& names, std::string_view path) {
+    for (auto end = path.find('/');; end = path.find('/', end + 1)) {
+        if (std::ranges::binary_search(names, path.substr(0, end), std::less<>{})) return true;
+        if (end == path.npos) return false;
+    }
+}
+
+}  // namespace
+
 struct WorkingDirectory::State {
     Place       place;
     std::string scope, branch;
@@ -497,20 +522,40 @@ struct WorkingDirectory::State {
     Result<void> in_its_terms(WriteBack& what);
     // The files of a branch made apart have no record of their own: what the version says of them stands
     // in for one, but for those too new when the branch was made to be told by their time.
-    void expect(const Listing& version, const View& view, Cache& known) const;
+    void expect(const Listing& version, const View& view, const std::optional<std::vector<std::string>>& only, Cache& known) const;
     Result<void> carried(const View& view, const std::vector<std::string>& present, const Cache& index,
                          std::vector<Refused>& refused);
+    std::optional<std::vector<std::string>> may_differ(kal_dir kept);
     Result<std::shared_ptr<const Listing>> base_names();
     Result<std::vector<Change>> differences(const ContentId& before, const Listing& after);
 };
 
-void WorkingDirectory::State::expect(const Listing& version, const View& view, Cache& known) const {
-    for (const auto& [path, entry] : version) {
-        if (entry.kind != Kind::file || recent(entry.modified_ns, apart.made)) continue;
-        if (view.of(path, false) == Standing::carried || given.contains(path)) continue;
+void WorkingDirectory::State::expect(const Listing& version, const View& view, const std::optional<std::vector<std::string>>& only, Cache& known) const {
+    of_these(version, only, [&](const std::string& path, const Entry& entry) {
+        if (entry.kind != Kind::file || recent(entry.modified_ns, apart.made)) return;
+        if (view.of(path, false) == Standing::carried || given.contains(path)) return;
         known.try_emplace(path, Cached{entry.size, entry.modified_ns, apart.made, {}, entry.modified_ns,
                                        entry.executable, entry.content});
-    }
+    });
+}
+
+// The names at which a directory made apart may be other than its base. The system has written down where it is other than what was laid, and
+// of what was made there and removed again nothing is left: where the base has got it meanwhile, the two trees tell.
+std::optional<std::vector<std::string>> WorkingDirectory::State::may_differ(kal_dir kept) {
+    auto       names = touched(kept);
+    const auto laid  = tree_of_laid(apart.laid);
+    if (!names || !laid) return std::nullopt;
+    if (*laid == base.tree) return names;
+    const TreeSource source = [this](const ContentId& id) -> std::shared_ptr<const Tree> {
+        auto held = place.history->tree(id);
+        return held ? *held : nullptr;
+    };
+    const auto since = compare(source, *laid, base.tree);
+    if (!since) return std::nullopt;
+    for (const auto& change : *since) names->push_back(change.path);
+    std::ranges::sort(*names);
+    names->erase(std::ranges::unique(*names).begin(), names->end());
+    return names;
 }
 
 // What was made or changed under the carried names: said, and never read into the store.
@@ -563,7 +608,6 @@ Result<WorkingDirectory::State::Collected> WorkingDirectory::State::collect(bool
     const auto held = base_names();
     if (!held) return std::unexpected(held.error());
     const Listing& before = **held;
-    if (!apart.laid.empty()) expect(before, view, *known);
     if (keep)
         if (const auto right = put_right(history, writing(), files.get()); !right) return std::unexpected(right.error());
     const auto writings = Writings::of(history, writing());
@@ -575,15 +619,38 @@ Result<WorkingDirectory::State::Collected> WorkingDirectory::State::collect(bool
         if (standing == Standing::plain || standing == Standing::read_only) return Take::record;
         return standing == Standing::carried && directory ? Take::record : Take::present;
     };
+    // Of a branch made apart it is known which names may have changed: only those are looked at, and all the rest is as its base.
+    std::optional<std::vector<std::string>> only;
+    Directory                               kept;
+    if (!apart.laid.empty()) {
+        if (auto opened = open_directory(place.at(), at() + "/kept")) kept = std::move(*opened), only = may_differ(kept.get());
+        expect(before, view, only, *known);
+    }
     // A directory in which nothing differs from its base was so at one moment: a second look would tell nothing more.
     const auto as_base = [&before](const Listing& listing) { return listing == before; };
-    auto now = snapshot(history, files.get(), choose, *known, {.keep = keep, .passes = keep ? 8 : 1, .known = as_base});
+    Effort effort {.keep = keep, .passes = keep ? 8 : 1, .known = as_base};
+    if (only) effort.touched = [this, &kept, first = std::move(only)]() mutable { return first ? std::exchange(first, std::nullopt) : may_differ(kept.get()); };
+    auto now = snapshot(history, files.get(), choose, *known, effort);
     if (!now) return std::unexpected(now.error());
+    const auto& looked_at = now->only;
 
-    Collected out {*held, std::move(now->listing), {}, std::move(now->notes), std::move(now->cache)};
-    std::erase_if(out.after, [&](const auto& e) {
-        return view.of(e.first, e.second.kind == Kind::directory) == Standing::carried;
+    Collected out {*held, {}, {}, std::move(now->notes), std::move(now->cache)};
+    if (looked_at) {
+        out.after = before;
+        std::vector<std::string> gone;
+        of_these(before, looked_at, [&](const std::string& path, const Entry&) { gone.push_back(path); });
+        for (const auto& path : gone) out.after.erase(path);
+        for (auto& [path, entry] : now->listing) out.after.insert_or_assign(path, std::move(entry));
+        const auto of_an_earlier_look = index();
+        if (!of_an_earlier_look) return std::unexpected(of_an_earlier_look.error());
+        for (const auto& [path, cached] : *of_an_earlier_look)
+            if (!is_of(*looked_at, path)) out.cache.try_emplace(path, cached);
+    } else out.after = std::move(now->listing);
+    std::vector<std::string> not_ours;
+    of_these(out.after, looked_at, [&](const std::string& path, const Entry& entry) {
+        if (view.of(path, entry.kind == Kind::directory) == Standing::carried) not_ours.push_back(path);
     });
+    for (const auto& path : not_ours) out.after.erase(path);
     // What is there and may not be read was not removed: it is as the version has it, with all beneath it, and that is said.
     for (const auto& path : now->closed) {
         out.refused.push_back({path, Why::unreadable});
@@ -605,17 +672,17 @@ Result<WorkingDirectory::State::Collected> WorkingDirectory::State::collect(bool
     if (auto checked = carried(view, noticed, *known, out.refused); !checked) return std::unexpected(checked.error());
 
     // What is not shown is as the version has it.
-    for (const auto& [path, entry] : before) {
+    of_these(before, looked_at, [&](const std::string& path, const Entry& entry) {
         const auto standing = view.of(path, entry.kind == Kind::directory);
-        if (standing == Standing::plain || standing == Standing::read_only) continue;
-        out.after.insert_or_assign(path, entry);
-    }
+        if (standing != Standing::plain && standing != Standing::read_only) out.after.insert_or_assign(path, entry);
+    });
     // So is what is only to be read, and a change of it is said.
-    std::set<std::string> touched;
+    std::set<std::string> read_only;
     for (const Listing* side : {&before, static_cast<const Listing*>(&out.after)})
-        for (const auto& [path, entry] : *side)
-            if (view.of(path, entry.kind == Kind::directory) == Standing::read_only) touched.insert(path);
-    for (const auto& path : touched) {
+        of_these(*side, looked_at, [&](const std::string& path, const Entry& entry) {
+            if (view.of(path, entry.kind == Kind::directory) == Standing::read_only) read_only.insert(path);
+        });
+    for (const auto& path : read_only) {
         const auto was = before.find(path);
         const auto is  = out.after.find(path);
         const bool there = was != before.end();
@@ -627,12 +694,13 @@ Result<WorkingDirectory::State::Collected> WorkingDirectory::State::collect(bool
     // What is beneath must be beneath a directory: where a file took one's place above what stays,
     // the directory stays.
     std::vector<std::string> above;
-    for (const auto& [path, _] : out.after)
+    of_these(out.after, looked_at, [&](const std::string& path, const Entry&) {
         for (auto end = path.find('/'); end != path.npos; end = path.find('/', end + 1)) {
             const auto parent = std::string_view{path}.substr(0, end);
             const auto at = out.after.find(parent);
             if (at == out.after.end() || at->second.kind != Kind::directory) above.emplace_back(parent);
         }
+    });
     for (const auto& path : above) {
         const auto at = out.after.find(path);
         if (at != out.after.end() && at->second.kind != Kind::directory) out.refused.push_back({path, Why::hidden});

@@ -27,10 +27,20 @@ by up to two and a half times.
 Flushes are the calls of the system that flush, counted from outside (`strace`) while one operation runs, on a tree of
 200 files.
 
-What still costs what the project holds, and not what changed: every record, `changes` and commit looks at every
-directory and file; a record or commit that finds a change looks until two looks agree and writes the note of the whole
-directory again; the first version of a scope is laid out in full; and once after a store is opened, the laid out
-version under the next layer is checked file by file (not measured).
+**Where the system says which names were changed** (`kal_fs_apart_begin`, openkal 0.27.6), a branch kept apart is looked at
+there alone. The same image and the same 50,000 files on the same computer, load average between 13 and 21, under a loader
+without the operation (okrun 0.10.0) and under one with it, one after the other, twice; medians of 5 calls.
+
+| Operation | without it, ms | with it, ms |
+|---|---|---|
+| changes, none, of a branch kept apart | 56, 57 | 2.8, 3.1 |
+| commit, one file changed | 199, 164 | 10.6, 10.9 |
+
+What still costs what the project holds, and not what changed: every record of a directory that is not a branch kept apart,
+and `changes` and commit of one where the system does not say what was changed, look at every directory and file; a
+record or commit that finds a change looks until two looks agree and writes the note of the whole directory again; the
+first version of a scope is laid out in full; and once after a store is opened, the laid out version under the next
+layer is checked file by file (not measured).
 
 ## How to repeat it
 

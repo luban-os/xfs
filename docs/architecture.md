@@ -85,6 +85,11 @@ modified within the last moments is noted nowhere and read again (`recent`, `sti
 until two looks agree, at most 8 times, then fail with `Cause::changing`. `changes()`, and `record` or `commit` of a
 directory as it last was, look once.
 
+In a branch kept apart only some names are looked at, where the system says which were changed (`touched`,
+`src/apart/`): those, and those at which the version that was laid out and the branch's present base differ, since of a
+name that was made, committed and removed again the system keeps nothing. All the rest is as the base has it. The operation is
+taken weakly: under a loader that is older than it everything is looked at, with the same result.
+
 What a change costs: a `record` that finds what the last one recorded (`Known`) returns its version; no file is read,
 nothing is asked of the store about contents, no tree is made and nothing is written. Where something differs, only the
 directories on the way to it are made into trees again (`trees_anew`), in `record` and in `commit`. An open `Store`
@@ -110,6 +115,7 @@ that needs the same is given another of the same contents.
 | Decision | Because | Instead of |
 |---|---|---|
 | Compare a directory with its version | it holds however the directory was made and whatever wrote it | hooks |
+| The system's account says where to look, never what changed | what is there is read and compared as ever; a mark that is not understood means a look at everything | taking the account for the changes |
 | Copy a small version even where apart is offered | in a copy no rename fails, `git mv` neither | always apart |
 | A layer over the last full version | laying out costs what changed, and a branch over it is as any other | layers on layers |
 | Contents, trees, version, then the name | an end at any step leaves every name at a whole version | repair |
@@ -127,7 +133,7 @@ The CI gate (`mtest gate`) fails when a requirement of `tests/ledgers/requiremen
 | Guarantee | Requirement, or check, and where |
 |---|---|
 | A record is of one moment, or says the directory is changing | `XFS-RECORD`, `tests/e2e/recording.cpp` |
-| A commit records exactly what changed | `XFS-CHANGES`, `tests/e2e/deriving.cpp` |
+| A commit records exactly what changed | `XFS-CHANGES`, `tests/e2e/deriving.cpp`, with work at random (`XFS_RANDOM_SEEDS=<first>-<last>`) |
 | An end at any step leaves every name at a whole version | `XFS-STORE-ORDER`, `tests/e2e/storing.cpp` |
 | Only what is as expected is written over, and it can be had again | `XFS-WRITE-BACK`, `tests/e2e/joining.cpp` |
 | An end at any point of a writing leaves every file its name | `XFS-WRITE-BACK-ENDED`, `tests/e2e/joining.cpp` |
@@ -141,6 +147,8 @@ The CI gate (`mtest gate`) fails when a requirement of `tests/ledgers/requiremen
 ## Limits
 
 - Not held: owners, permissions but the right to execute, extended attributes, sockets, pipes, hard-link relations.
+  A file that `write_back` or a commit puts in the place of another is given that one's owner and permissions, where the
+  system can do so (`KAL_RENAME_KEEP_ACCESS`, openkal 0.27.6); elsewhere it has those of a new file.
 - Where a volume tells no time of its own of a change, a rewrite that keeps size and modification time is not seen.
 - `write_back` is not atomic over files (ask again to finish one). A store takes one writer and needs file locks.
 - What is not flushed, and the two things done by name alone, where a link can slip in: [store.md](store.md).

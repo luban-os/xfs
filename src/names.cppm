@@ -61,6 +61,37 @@ bool may_be_going(int condition, int tries) {
     return true;
 }
 
+// A directory beneath which a name is what has it (KAL_DIR_NO_RESOLVE of openkal 0.27.6, by its number: this is built with an earlier one
+// as well). Nothing where there is none such here.
+constexpr kal_uintptr kNoResolve = kal_uintptr{1} << 3;
+std::optional<int> opened_as_it_is(kal_dir in, std::string_view name, fs::open_flags flags, kal_file* out) {
+    static std::atomic<bool> known {true};
+    if (!known) return std::nullopt;
+    const kal_dir_rights rights {sizeof(kal_dir_rights), 0, kNoResolve, {}};
+    kal_dir walked {};
+    if (const int e = kal_fs_dir_attenuate(in, &rights, &walked)) {
+        if (e == kal_err_invalid) known = false;    // the position is not known
+        return std::nullopt;
+    }
+    int e = fs::open_file(walked, name.data(), name.size(), flags, out);
+    fs::close(walked);
+    if (e == kal_ok) {
+        // A directory is opened as well where it is only read.
+        auto is = fs::info_for_caller();
+        e = kal_fs_file_info(*out, 0, &is);
+        if (e == kal_ok && is.kind == kal_node_directory) e = kal_err_is_directory;
+        if (e != kal_ok) fs::close(std::exchange(*out, kal_file{}));
+    }
+    // What is no file is refused as one: said as it is below.
+    if (e == kal_err_permission) {
+        kal_node_info there;
+        if (const int why = look(in, name, there)) return why;
+        if (there.kind == kal_node_directory) e = kal_err_is_directory;
+        else if (there.kind != kal_node_file && there.kind != kal_node_absent) e = kal_err_exists;
+    }
+    return e;
+}
+
 }  // namespace
 
 int open_directory(kal_dir in, std::string_view name, kal_dir* out) {
@@ -99,6 +130,8 @@ int open_beneath(kal_dir top, std::string_view path, kal_dir* out) {
 }
 
 int open_file(kal_dir in, std::string_view name, fs::open_flags flags, kal_file* out) {
+    // By the system itself, where it walks a name that way: nothing comes between a look and the opening.
+    if (const auto walked = opened_as_it_is(in, name, flags, out)) return *walked;
     const auto has = [&](fs::open_flags one) { return (flags.bits & one.bits) != 0; };
     const bool makes = has(fs::open::create), alone = makes && has(fs::open::exclusive), cuts = has(fs::open::truncate);
     auto plain = flags;

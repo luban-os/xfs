@@ -53,6 +53,8 @@ struct Snapshot {
     std::vector<std::string> closed;                   // ... and those that are there and may not be read, which are noted as well
     std::vector<Note>        notes;
     Cache                    cache;
+    // What was looked at, where it is not all of the directory: these names, each with all beneath it. The rest is as it was.
+    std::optional<std::vector<std::string>> only;
 };
 
 struct Effort {
@@ -66,6 +68,8 @@ struct Effort {
     // Where the directory is as this says, nothing is read, asked of the store or made. A file noted only by its
     // size and times is in there only where they tell it (`recent`); one that is not is looked at as ever.
     const Known* before { nullptr };
+    // Which names may be other than they were, where somebody keeps an account of that: nothing else is looked at then.
+    std::function<std::optional<std::vector<std::string>>()> touched {};
     std::function<void()> between {};    // called after the first copy of each pass (tests)
 };
 
@@ -100,6 +104,7 @@ struct Look {
     std::vector<std::string> closed;    // directories that may not be read
     std::vector<Note>        notes;
     bool              moved { false };    // something went while it was being looked at
+    std::optional<std::vector<std::string>> only;    // Snapshot::only
 };
 
 // Whether what could not be read is gone, or something else by now. A directory that was removed while it is open refuses,
@@ -191,10 +196,46 @@ private:
     std::optional<Error>     failed_;
 };
 
-Result<Look> scan(kal_dir directory, const Classify& classify) {
+// These names, as a look at everything finds them: what lies beneath one that is not looked into is that one.
+Result<void> look_at_these(kal_dir directory, const std::vector<std::string>& names, const Classify& classify, Look& out,
+                           std::vector<std::string>& below) {
+    std::vector<std::string> those;
+    for (const auto& name : names) {
+        auto end = name.find('/');
+        while (end != name.npos && classify(std::string_view{name}.substr(0, end), Node::directory) == Take::record) end = name.find('/', end + 1);
+        those.push_back(name.substr(0, end));
+    }
+    std::ranges::sort(those);
+    those.erase(std::ranges::unique(those).begin(), those.end());
+    std::string above = "/";    // no name
+    Directory   in;
+    for (const auto& path : those) {
+        const auto slash = path.rfind('/');
+        const auto parent = path.substr(0, slash == path.npos ? 0 : slash);
+        if (parent != above) {
+            auto opened = open_directory(directory, parent);
+            // With what it was in, a name has gone as well.
+            if (!opened && !parent.empty() && is_gone(directory, parent, opened.error())) continue;
+            if (!opened) return std::unexpected(opened.error());
+            in = std::move(*opened), above = parent;
+        }
+        const auto name = path.substr(slash == path.npos ? 0 : slash + 1);
+        const auto info = look(in.get(), name);
+        if (!info) return std::unexpected(info.error());
+        if (info->node == Node::absent) continue;
+        const auto seen = look_at(out, in, name, path, *info, classify, below);
+        if (!seen && !is_gone(directory, path, seen.error())) return std::unexpected(seen.error());
+        if (!seen) out.moved = true;
+    }
+    out.only = std::move(those);
+    return {};
+}
+
+Result<Look> scan(kal_dir directory, const Classify& classify, const Effort& effort) {
     Look out;
     std::vector<std::string> below;
-    if (auto top = look_into(directory, "", classify, out, below); !top) return std::unexpected(top.error());
+    const auto these = effort.touched ? effort.touched() : std::nullopt;
+    if (auto top = these ? look_at_these(directory, *these, classify, out, below) : look_into(directory, "", classify, out, below); !top) return std::unexpected(top.error());
     if (!below.empty()) {
         Looking looking {directory, classify, std::move(below)};
         std::vector<Look> parts(kLookers);
@@ -539,7 +580,7 @@ Cache decode_cache(std::string_view bytes) {
 
 Result<Snapshot> snapshot(History& history, kal_dir directory, const Classify& classify, const Cache& prior,
                           const Effort& effort) {
-    auto first = scan(directory, classify);
+    auto first = scan(directory, classify, effort);
     if (!first) return std::unexpected(first.error());
     if (effort.before && as_remembered(*first, *effort.before)) {
         Snapshot out;
@@ -556,10 +597,11 @@ Result<Snapshot> snapshot(History& history, kal_dir directory, const Classify& c
         if (effort.between) effort.between();
         out.closed.append_range(first->closed);
         notes_of(*first, out.closed, out.notes);
-        if (effort.passes == 1 || (effort.known && effort.known(out.listing))) return out;
-        auto second = scan(directory, classify);
+        out.only = first->only;
+        if (effort.passes == 1 || (!out.only && effort.known && effort.known(out.listing))) return out;
+        auto second = scan(directory, classify, effort);
         if (!second) return std::unexpected(second.error());
-        if (*copied && !first->moved && !second->moved && same(first->found, second->found)) {
+        if (*copied && !first->moved && !second->moved && first->only == second->only && same(first->found, second->found)) {
             const auto steady = still(history, directory, *first, out.listing, newly);
             if (!steady) return std::unexpected(steady.error());
             if (*steady) return out;

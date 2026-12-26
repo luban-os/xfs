@@ -175,7 +175,8 @@ names are shown, about how many bytes it takes, and two times in nanoseconds sin
 
 A directory that is recorded or written into, and a working directory, may be changed by others at any time, who may
 put a link where a directory or a file was. Each directory on the way to a name is opened from the one above it and is
-the one that has its name there; a file is opened the same way. What a link leads to is not read, written or removed.
+the one that has its name there; a file is opened the same way, by the system in one step where it can
+(`KAL_DIR_NO_RESOLVE`, openkal 0.27.6). What a link leads to is not read, written or removed.
 
 Two things are done by a name alone, between a look at it and a look after: the right to execute is given so everywhere,
 and on Windows a new file is made so, also where a link leads to nothing. Whoever puts a link there in between has a file

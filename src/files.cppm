@@ -113,6 +113,11 @@ Result<std::string> read_text(const Base& base, std::string_view path);       //
 Result<void> write_text(const Base& base, std::string_view path, std::string_view bytes, bool durable);
 
 bool volume_has(kal_dir directory, kal::fs::props property);
+
+// The names that may be other than they were in a directory whose changes are kept apart, as what they are `kept` in has them written
+// down: each itself and all beneath it, and one may be gone. No change is left out. Nothing where there is no such account, or where it
+// cannot be read now.
+std::optional<std::vector<std::string>> touched(kal_dir kept);
 std::string random_name();
 std::int64_t now_ns();
 
@@ -123,6 +128,7 @@ Result<void> in_parallel(std::size_t count, const std::function<Result<void>(std
 
 module :private;
 
+import luban.xfs.apart;
 import luban.xfs.names;
 
 namespace luban::xfs {
@@ -432,6 +438,34 @@ Result<Names> list(const Base& base, std::string_view path) {
     const auto opened = open_directory(base, path);
     if (!opened) return std::unexpected(opened.error());
     return list(*opened, path);
+}
+
+std::optional<std::vector<std::string>> touched(kal_dir kept) {
+    const auto begin = apart::begin();
+    const auto next  = apart::next();
+    if (begin == nullptr || next == nullptr) return std::nullopt;
+    enum : int { written = 1, removed = 2, beneath = 3, replaced = 4 };
+    std::vector<std::string>    out, todo {""};
+    std::array<char, kName> name;
+    while (!todo.empty()) {
+        const auto at = std::move(todo.back());
+        todo.pop_back();
+        kal_uintptr iterator = 0;
+        if (const int e = begin(kept, at.data(), at.size(), &iterator); e == kal_err_not_found) continue;    // nothing beneath it
+        else if (e != kal_ok) return std::nullopt;
+        while (iterator != 0) {
+            kal_uintptr length = 0;
+            int         what   = 0;
+            if (next(kept, &iterator, name.data(), name.size(), &length, &what) != kal_ok || length > name.size()) return std::nullopt;
+            if (length == 0) continue;
+            auto path = at.empty() ? std::string{name.data(), length} : std::format("{}/{}", at, std::string_view{name.data(), length});
+            if (what == beneath) todo.push_back(std::move(path));
+            else if (what == written || what == removed || what == replaced) out.push_back(std::move(path));
+            else return std::nullopt;
+        }
+    }
+    std::ranges::sort(out);
+    return out;
 }
 
 Result<Names> list(const Directory& directory, std::string_view called) {
