@@ -55,11 +55,11 @@ bool can_keep_apart(kal_dir kept);
 Result<Directory> apart_over(kal_dir base, const Base& area, const std::string& at);
 
 // How much is kept of the laid out versions that nothing reads, so that the next laying out has something to be a layer
-// over. The limits are the caller's; as it stands nothing is kept.
+// over. The limits are the caller's; as it stands nothing is kept. A full volume keeps little of them, however large it is.
 struct Keeping {
     std::chrono::nanoseconds age { 0 };               // what was not used for longer goes; nought: nothing is kept
     std::uint64_t            bytes { 0 };             // what is kept takes no more than this
-    std::uint32_t            free_percent { 0 };      // of the volume is left free, as far as removing what is kept does it
+    std::uint32_t            of_free_percent { 0 };   // nor more than this much of what the volume has free without it; nought: that is not asked
 };
 
 struct LaidOut {
@@ -161,9 +161,12 @@ Result<void> make_right(History& history, const Base& into, const std::string& p
 }
 
 Result<void> make_whole(History& history, const Listing& listing, const Base& into) {
-    for (const auto& [path, entry] : listing)
-        if (auto right = make_right(history, into, path, entry); !right) return right;
-    return {};
+    std::vector<const Listing::value_type*> files;
+    for (const auto& one : listing) {
+        if (one.second.kind == Kind::file) files.push_back(&one);
+        else if (auto right = make_right(history, into, one.first, one.second); !right) return right;
+    }
+    return in_parallel(files.size(), [&](std::size_t i) { return make_right(history, into, files[i]->first, files[i]->second); });
 }
 
 std::string hex_of(const ContentId& id) { return id.text().substr(id.text().find(':') + 1); }
@@ -515,8 +518,8 @@ Result<std::set<std::string>> last_of(const Base& area, const std::vector<Record
     return out;
 }
 
-// What of those that stay for later goes after all: what is too old, then the least lately used while they are too much
-// or the volume too full. A layer goes with what it stands on.
+// What of those that stay for later goes after all: what is too old, then the least lately used while they are too much. A
+// layer goes with what it stands on.
 void bound(std::map<std::string, LaidOut>& all, const Keeping& keeping, kal_dir volume) {
     std::vector<LaidOut*> kept;
     std::uint64_t total = 0, freed = 0;
@@ -529,15 +532,14 @@ void bound(std::map<std::string, LaidOut>& all, const Keeping& keeping, kal_dir 
         return std::tuple{a->used_ns, !a->layer, std::string_view{a->name}}
              < std::tuple{b->used_ns, !b->layer, std::string_view{b->name}};
     });
-    std::uint64_t whole = 0, available = 0;
-    const bool told = keeping.free_percent != 0 && kal_fs_capacity(volume, &whole, &available) == kal_ok;
-    const std::uint64_t room = told ? whole / 100 * std::min<std::uint64_t>(keeping.free_percent, 100) : 0;
+    std::uint64_t whole = 0, available = 0, most = keeping.bytes;
+    if (keeping.of_free_percent != 0 && kal_fs_capacity(volume, &whole, &available) == kal_ok)
+        most = std::min(most, (available + freed + total) / 100 * std::min<std::uint64_t>(keeping.of_free_percent, 100));
     const auto old = now_ns() - keeping.age.count();
     const auto leave = [&](LaidOut& one) {
         if (!one.stays || one.in_use) return;
         one.stays = false;
         total -= one.bytes;
-        freed += one.bytes;
     };
     const auto goes = [&](LaidOut& one) {
         leave(one);
@@ -548,7 +550,7 @@ void bound(std::map<std::string, LaidOut>& all, const Keeping& keeping, kal_dir 
     for (auto* one : kept)
         if (one->used_ns < old) goes(*one);
     for (auto* one : kept)
-        if (total > keeping.bytes || (told && available + freed < room)) goes(*one);
+        if (total > most) goes(*one);
 }
 
 }  // namespace

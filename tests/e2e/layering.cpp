@@ -673,10 +673,10 @@ E2E Xfs__WhatIsKeptIsWithinTheCallersLimits{"Xfs.WhatIsKeptIsWithinTheCallersLim
     expect(eq(of("project"), 40 * 4096u) && eq(of("second"), 50 * 4096u));
 
     const auto stays = [&](const xfs::Keeping& keeping) {
-        std::string out;
+        std::set<std::string> of;
         for (const auto& one : must(w.store.laid_out(keeping)))
-            if (one.stays) out += one.scope + " ";
-        return out;
+            if (one.stays) of.insert(one.scope + " ");
+        return of | std::views::join | std::ranges::to<std::string>();
     };
     auto limit = kWeek;
     limit.bytes = 89 * 4096;    // one byte short of both, whichever way it is counted
@@ -687,8 +687,8 @@ E2E Xfs__WhatIsKeptIsWithinTheCallersLimits{"Xfs.WhatIsKeptIsWithinTheCallersLim
     limit.age = std::chrono::nanoseconds{1};
     expect(eq(stays(limit), std::string{}));
     limit = kWeek;
-    limit.free_percent = 100;    // no volume has that much
-    expect(eq(stays(limit), std::string{}));
+    limit.of_free_percent = 1;    // of what is free, however full the volume is: both are far less
+    expect(eq(stays(limit), std::string{"project second "}));
     expect(eq(stays({}), std::string{}));
 
     limit = kWeek;

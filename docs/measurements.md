@@ -21,6 +21,7 @@ by up to two and a half times.
 | derive, kept apart, over a version already laid out | 11, 3 | 8, 3 | 2 |
 | lay out a version one file apart from the last | 417, 277 | 1.9, 1.8 | 0 |
 | derive, kept apart, of a version one file apart | 560, 350 | 18, 25 | 2 |
+| derive, kept apart, over one laid out, the store newly opened | | 62 | 2 |
 | changes, none, of a branch kept apart | 217, 177 | 60, 68 | 0 |
 | commit, one file changed | 929, 371 | 196, 171 | 4 |
 
@@ -40,7 +41,7 @@ What still costs what the project holds, and not what changed: every record of a
 and `changes` and commit of one where the system does not say what was changed, look at every directory and file; a
 record or commit that finds a change looks until two looks agree and writes the note of the whole directory again; the
 first version of a scope is laid out in full; and once after a store is opened, the laid out version under the next
-layer is checked file by file (not measured).
+layer is looked at file by file, on several threads (the row of the store newly opened, measured later on the same computer).
 
 ## How to repeat it
 

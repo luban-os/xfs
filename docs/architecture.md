@@ -68,8 +68,8 @@ openkal
 6. `Store::collect` removes what no name and no working directory needs; `Store::forget` lets go of a directory. A
    laid out version that no branch or program reads goes too, unless the caller has it kept (`Keeping`): for each
    scope and each selection of names, the full one laid out last and the layer on it used last, while they are no
-   older than `age`, take no more than `bytes` together and leave `free_percent` of the volume free, the least lately
-   used going first. xfs has no limits of its own: without them nothing is kept. `Store::laid_out` says what there is
+   older than `age`, take no more than `bytes` together, nor than `of_free_percent` of what the volume has free without
+   them, the least lately used going first. xfs has no limits of its own: without them nothing is kept. `Store::laid_out` says what there is
    and what would stay, removing nothing.
 
 A file that whoever records may not read is left out of the version, and noted.

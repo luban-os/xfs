@@ -106,6 +106,22 @@ Bench Xfs__WhatABranchCosts{"Xfs.WhatABranchCosts", tag{"bench"}, [] {
     derive("derive.copy", xfs::Way::copy);
     // Apart where changes can be kept apart, after the version was laid out once; else a copy again.
     derive("derive.apart", xfs::Way::apart);
+    // The same by a store that was opened a moment ago: what is laid out is looked at once.
+    bench::each("derive.reopened", [&](bench::lap& l) {
+        l.pause();
+        work = xfs::WorkingDirectory{};
+        if (branches > 0) static_cast<void>(scope.drop(std::format("b{}", branches)));
+        scope = xfs::Scope{};
+        store = xfs::Store{};
+        store = must(xfs::Store::open(store_at.get()));
+        scope = must(store.scope("p"));
+        const auto next = std::format("b{}", ++branches);
+        l.resume();
+        work = must(scope.derive(version, next, {}, std::nullopt, xfs::Way::apart));
+    }, kFew);
+    must(work.discard());
+    work = xfs::WorkingDirectory{};
+    must(scope.drop(std::format("b{}", branches)));
     // A version laid out for the first time, which the first branch kept apart waits for.
     const Dir changing = scratch("changing");
     fill(changing.get());
