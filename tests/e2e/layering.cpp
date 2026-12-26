@@ -214,6 +214,30 @@ E2E Xfs__ALayerShowsWhatItsBranchDoes{"Xfs.ALayerShowsWhatItsBranchDoes", tag{"l
     expect(eq(read(two.directory(), "d1/f1"), std::string{"another"}));
 }};
 
+// One that leaves nothing out is laid out once for all who ask, whatever they would leave out; and so is what comes after it a
+// layer for each of them.
+E2E Xfs__OneLaidOutIsTheBaseForAllWhoAsk{"Xfs.OneLaidOutIsTheBaseForAllWhoAsk", tag{"layer"}, clause{"XFS-LAYER"}, [] {
+    if (!keeps_apart()) skip("changes are not kept apart here: no version is laid out to be read");
+    World w;
+    fill(w.project.get(), 50);
+    const xfs::Hidden hides {{"secret"}, {}, {}};
+    const auto asks = [&](std::string_view branch) {
+        const auto version = w.record();
+        static_cast<void>(must(w.scope().freeze(version)));
+        const auto work = must(w.scope().derive(version, branch, hides, std::nullopt, Way::apart));
+        expect(eq(held_in(work.directory()), held_in(w.project.get())));
+    };
+    asks("one");
+    expect(eq(w.placed(), 50u));
+    write(w.project.get(), "d3/f3", "changed");
+    asks("two");
+    expect(eq(w.placed(), 52u));
+    w.reopen();
+    write(w.project.get(), "d3/f3", "changed once more");
+    asks("three");
+    expect(eq(w.placed(), 2u));
+}};
+
 E2E Xfs__WhatDiffersTooMuchIsLaidOutInFull{"Xfs.WhatDiffersTooMuchIsLaidOutInFull", tag{"layer"}, clause{"XFS-LAYER"}, [] {
     if (!keeps_apart()) skip("changes are not kept apart here: no version is laid out to be read");
     World w;

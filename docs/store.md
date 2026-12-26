@@ -19,7 +19,7 @@
 | `work/<scope>/<branch>/` | a working directory and its state |
 | `frozen/<tree>/`, `frozen/<tree>-<part>/` | a version laid out to be read, all of it or what a branch is shown |
 | `frozen/<tree>+<full>+<what>-<random>/` | a version as one layer over the laid out `frozen/<full>` |
-| `laid/<scope>/<name>` | what is noted of `frozen/<name>`: what it holds and when it was last used |
+| `laid/<scope>/<what>/<name>` | what is noted of `frozen/<name>`: what it holds and when it was last used |
 | `tmp/` | what is being written. It is emptied when the store is opened |
 
 A store is made in an empty directory; a directory that holds something else is refused. A store of format 1,
@@ -168,7 +168,7 @@ it stands on, and in `<what>` which selection of names it is of. A branch names 
 that one is held by another program or is not whole, opening the branch names another of the same contents there.
 What a layer stands on is collected no sooner than the layer, and a layer that a program still reads through stays.
 
-`laid/<scope>/<name>` is one line, `<what> <tree> <names> <bytes> <made> <used>`: the selection, the tree, how many
+`laid/<scope>/<what>/<name>` is one line, `<what> <tree> <names> <bytes> <made> <used>`: the selection, the tree, how many
 names are shown, about how many bytes it takes, and two times in nanoseconds since 1970. It only saves work.
 
 ## Directories others write into

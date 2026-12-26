@@ -330,7 +330,7 @@ Result<std::optional<Shown>> hold_layer(History& history, const Base& area, cons
     return std::optional{Shown{name, shared}};
 }
 
-// What is noted of a laid out version, under `laid/<scope>/<name>`: only what collecting and the next laying out go by.
+// What is noted of a laid out version, under `laid/<scope>/<selection>/<name>`: only what collecting and the next laying out go by.
 struct Noted {
     std::string   name;    // beneath the area
     std::string   what;
@@ -339,8 +339,9 @@ struct Noted {
     std::int64_t  made { 0 }, used { 0 };
 };
 
-std::string noted_at(const std::string& scope, std::string_view name) {
-    return std::format("laid/{}/{}", scope, name.substr(kFrozen.size()));
+// Each selection has its own: a full one that leaves nothing out is that of several.
+std::string noted_at(const std::string& scope, const std::string& what, std::string_view name) {
+    return std::format("laid/{}/{}/{}", scope, what, name.substr(kFrozen.size()));
 }
 
 std::string encode_noted(const Noted& n) {
@@ -373,11 +374,12 @@ Result<std::vector<Noted>> fulls_noted(History& history, const std::string& scop
     if (!names) return std::unexpected(names.error());
     std::vector<Noted> out;
     for (const auto& name : *names) {
-        if (name.find('+', under.size()) != name.npos) continue;
+        const auto last = std::string_view{name}.substr(name.rfind('/') + 1);
+        if (last.contains('+')) continue;
         const auto value = history.storage().read(name);
         if (!value) return std::unexpected(value.error());
         if (!*value) continue;
-        if (auto one = decode_noted(std::string_view{name}.substr(under.size() + 1), **value)) out.push_back(std::move(*one));
+        if (auto one = decode_noted(last, **value)) out.push_back(std::move(*one));
     }
     return out;
 }
@@ -385,7 +387,7 @@ Result<std::vector<Noted>> fulls_noted(History& history, const std::string& scop
 // A laid out version was used: what is noted of it says when, and of a layer also of the full one beneath.
 Result<void> note_used(History& history, const Showing& showing, const std::string& name, const std::string& what,
                        const ContentId& tree, std::uint64_t names, std::uint64_t bytes) {
-    const auto at = noted_at(showing.scope, name);
+    const auto at = noted_at(showing.scope, what, name);
     const auto value = history.storage().read(at);
     if (!value) return std::unexpected(value.error());
     const auto now = now_ns();
@@ -395,10 +397,10 @@ Result<void> note_used(History& history, const Showing& showing, const std::stri
     return history.storage().note(at, encode_noted(*noted));
 }
 
-Result<void> note_base_used(History& history, const Showing& showing, const std::string& layer) {
+Result<void> note_base_used(History& history, const Showing& showing, const std::string& layer, const std::string& what) {
     const auto base = base_of(layer);
     if (!base) return {};
-    const auto at = noted_at(showing.scope, *base);
+    const auto at = noted_at(showing.scope, what, *base);
     const auto value = history.storage().read(at);
     if (!value) return std::unexpected(value.error());
     auto noted = *value ? decode_noted(std::string_view{*base}.substr(kFrozen.size()), **value) : std::nullopt;
@@ -484,7 +486,7 @@ Result<std::vector<Record>> all_noted(History& history) {
         if (!value) return std::unexpected(value.error());
         const auto first = std::string_view{"laid/"}.size(), slash = name.find('/', first);
         if (!*value || slash == name.npos) continue;
-        if (auto one = decode_noted(std::string_view{name}.substr(slash + 1), **value))
+        if (auto one = decode_noted(std::string_view{name}.substr(name.rfind('/') + 1), **value))
             out.push_back({name.substr(first, slash - first), std::move(*one)});
     }
     return out;
@@ -642,7 +644,7 @@ Result<Shown> lay_shown(History& history, const Base& area, const Showing& showi
         const auto is = tree_of_laid(shown.name);
         if (auto noted = note_used(history, showing, shown.name, what, is.value_or(tree), names, bytes); !noted)
             return std::unexpected(noted.error());
-        if (auto noted = note_base_used(history, showing, shown.name); !noted) return std::unexpected(noted.error());
+        if (auto noted = note_base_used(history, showing, shown.name, what); !noted) return std::unexpected(noted.error());
         return shown;
     };
     const auto there = [&](const std::string& name) -> Result<bool> {
