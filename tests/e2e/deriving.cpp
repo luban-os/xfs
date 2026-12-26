@@ -398,6 +398,33 @@ E2E Xfs__ARightGivenIsAChange{"Xfs.ARightGivenIsAChange", tag{"derive"}, clause{
     }
 }};
 
+// Others work in the directory carried names are copied from, `git gc` that packs what lay in directories: what goes meanwhile
+// is not there, and the branch is made.
+E2E Xfs__WhatGoesWhileItIsCarriedIsNotThere{"Xfs.WhatGoesWhileItIsCarriedIsNotThere", tag{"derive"}, clause{"XFS-RECORD-RULES"}, [] {
+    World w;
+    write(w.project.get(), "file", "original");
+    write(w.project.get(), ".env", "KEY=secret\n");
+    auto scope = w.scope({{}, {".env"}, {}, 0});
+    const auto version = must(scope.record(w.project.get(), "first")).version;
+    std::jthread other{[&](const std::stop_token& enough) {
+        while (!enough.stop_requested())
+            for (int i = 0; i < 64; ++i) {
+                const auto at = std::format("many/{}", i);
+                static_cast<void>(xfs::make_directories(w.project.get(), at));
+                static_cast<void>(xfs::write_text(w.project.get(), at + "/.env", "x", false));
+                static_cast<void>(xfs::remove_all(w.project.get(), std::format("many/{}", (i + 32) % 64)));
+            }
+    }};
+    int made = 0;
+    for (const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{1}; std::chrono::steady_clock::now() < until; ++made) {
+        const auto name = std::format("b{}", made);
+        const auto work = scope.derive(version, name, {}, w.project.get(), Way::copy);
+        expect(fatal(work.has_value())) << made << ": " << (work ? "" : work.error().what);
+        expect(there(work->directory(), ".env") && there(work->directory(), "file"));
+    }
+    expect(gt(made, 2));
+}};
+
 // A carried file takes the place of what the version holds under that name, all of it.
 E2E Xfs__ACarriedFileReplacesAllOfWhatWasRecorded{"Xfs.ACarriedFileReplacesAllOfWhatWasRecorded", tag{"derive"},
                                                   clause{"XFS-RECORD-RULES"}, [] {

@@ -76,6 +76,10 @@ struct Effort {
 Result<Snapshot> snapshot(History& history, kal_dir directory, const Classify& classify, const Cache& prior,
                           const Effort& effort = {});
 
+// Whether what could not be read is gone, or something else by now. A directory that was removed while it is open refuses,
+// on some systems, whatever is asked of it: then it has no name any more.
+bool is_gone(kal_dir top, std::string_view path, const Error& why);
+
 // Whether a time is too near to `now` for two writes within it to be told apart by it.
 bool recent(std::int64_t modified_ns, std::int64_t now);
 
@@ -106,14 +110,6 @@ struct Look {
     bool              moved { false };    // something went while it was being looked at
     std::optional<std::vector<std::string>> only;    // Snapshot::only
 };
-
-// Whether what could not be read is gone, or something else by now. A directory that was removed while it is open refuses,
-// on some systems, whatever is asked of it: then it has no name any more.
-bool is_gone(kal_dir top, std::string_view path, const Error& why) {
-    if (why.cause != Cause::not_allowed) return why.cause == Cause::not_found || why.cause == Cause::exists;
-    const auto now = look(top, path);
-    return now && now->node == Node::absent;
-}
 
 // A name of a directory that is open.
 Result<void> look_at(Look& look_, const Directory& in, const std::string& name, std::string path, const Info& info,
@@ -529,6 +525,12 @@ bool as_remembered(const Look& look_, const Known& before) {
 }
 
 }  // namespace
+
+bool is_gone(kal_dir top, std::string_view path, const Error& why) {
+    if (why.cause != Cause::not_allowed) return why.cause == Cause::not_found || why.cause == Cause::exists;
+    const auto now = look(top, path);
+    return now && now->node == Node::absent;
+}
 
 Classify everything() {
     return [](std::string_view, Node) { return Take::record; };

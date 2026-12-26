@@ -303,6 +303,7 @@ struct View {
 };
 
 // The carried names of a directory, copied into another that nobody else has yet. They go past the store: it never holds them.
+// Others work in that directory: what went since it was listed is not there.
 Result<void> carry_over(kal_dir from, const Base& into, const View& view, Cache& index) {
     const Classify choose = [&](std::string_view path, Node node) {
         const auto standing = view.of(path, node == Node::directory);
@@ -315,6 +316,7 @@ Result<void> carry_over(kal_dir from, const Base& into, const View& view, Cache&
         todo.pop_back();
         const auto in    = open_directory(from, at);
         const auto names = in ? list(*in, at) : Result<Names>{std::unexpected(in.error())};
+        if (!names && !at.empty() && is_gone(from, at, names.error())) continue;
         if (!names) return std::unexpected(names.error());
         for (const auto& [name, info] : *names) {
             const auto path = at.empty() ? name : at + "/" + name;
@@ -324,12 +326,13 @@ Result<void> carry_over(kal_dir from, const Base& into, const View& view, Cache&
                 continue;
             }
             if (info.node != Node::file || view.of(path, false) != Standing::carried) continue;
+            auto source = File::open(in->get(), name, kal::fs::open::read);
+            if (!source && is_gone(from, path, source.error())) continue;
+            if (!source) return std::unexpected(source.error());
             const auto slash = path.rfind('/');
             if (slash != path.npos) {
                 if (auto made = make_directories(into, path.substr(0, slash)); !made) return std::unexpected(made.error());
             }
-            auto source = File::open(in->get(), name, kal::fs::open::read);
-            if (!source) return std::unexpected(source.error());
             auto target = File::open(into, path, kal::fs::open::write | kal::fs::open::create | kal::fs::open::truncate);
             if (!target) return std::unexpected(target.error());
             ContentHash hash;
