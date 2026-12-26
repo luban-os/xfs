@@ -86,7 +86,7 @@ until two looks agree, at most 8 times, then fail with `Cause::changing`. `chang
 directory as it last was, look once.
 
 In a branch kept apart only some names are looked at, where the system says which were changed (`touched`,
-`src/apart/`): those, and those at which the version that was laid out and the branch's present base differ, since of a
+`src/optional/`): those, and those at which the version that was laid out and the branch's present base differ, since of a
 name that was made, committed and removed again the system keeps nothing. All the rest is as the base has it. The operation is
 taken weakly: under a loader that is older than it everything is looked at, with the same result.
 
@@ -121,6 +121,7 @@ that needs the same is given another of the same contents.
 | Contents, trees, version, then the name | an end at any step leaves every name at a whole version | repair |
 | A conflict is a value beside a whole tree | every side can still be had | markers in files |
 | The caller gives other contents for files (`Filter`) | the originals are nowhere the branch reaches | hiding reads |
+| What is removed is opened up for its owner first where that is refused | a language closes its cache of what it fetched, and a run's directory could never be removed | leaving it, and saying so |
 | A server lets a client keep a directory's name for a second, and nothing else of what may change | a path is walked name by name, and each would be a request; what has the name then is what answers | keeping nothing, or files' names too |
 | Ask what the volume does, never which system | one image runs on every system | `#ifdef` |
 

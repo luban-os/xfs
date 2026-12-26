@@ -2,6 +2,7 @@
 // runs this same set.
 import std;
 import luban.xfs;
+import luban.xfs.optional;
 import luban.xfs.test.support;
 import mcpplibs.mtest;
 
@@ -254,6 +255,29 @@ E2E Xfs__AWorkingDirectorySurvivesAnEnd{"Xfs.AWorkingDirectorySurvivesAnEnd", ta
         expect(head.has_value() && head->label == "now") << "the branch keeps its versions";
         must(scope.drop("agent"));
         expect(!must(scope.head("agent")).has_value() && must(scope.branches()).empty());
+    }
+}};
+
+// A language closes its cache of what it fetched, and what is closed stood in the way of its branch's end for ever.
+E2E Xfs__WhatAProgramClosedGoesWithItsBranch{"Xfs.WhatAProgramClosedGoesWithItsBranch", tag{"derive"}, clause{"XFS-DERIVE"}, [] {
+    const auto writable = xfs::optional::set_writable();
+    const auto closed = [&](kal_dir in, std::string_view name) { return writable != nullptr && writable(in, name.data(), name.size(), 0) == kal_ok; };
+    for (const auto way : ways()) {
+        World w;
+        write(w.project.get(), "a", "a");
+        auto scope = w.scope();
+        const auto version = must(scope.record(w.project.get(), "first")).version;
+        auto work = must(scope.derive(version, "agent", {}, std::nullopt, way));
+        write(work.directory(), "cache/module/file", "fetched");
+        write(work.directory(), "cache/module/beneath/file", "fetched");
+        write(work.directory(), "cache/list", "one");
+        for (const auto* name : {"cache/module/beneath/file", "cache/module/beneath", "cache/module", "cache"})
+            if (!closed(work.directory(), name)) skip("this system has no way to say who may write (openkal 0.27.6)");
+        const auto changes = said(must(work.commit("run")).changes);
+        expect(std::ranges::contains(changes, "added cache/module/beneath/file") && eq(changes.size(), 6u)) << "with the three directories";
+        must(work.discard());
+        expect(must(w.store.usage()).working.empty()) << "nothing of it is left";
+        must(scope.drop("agent"));
     }
 }};
 

@@ -19,9 +19,14 @@ int open_beneath(kal_dir top, std::string_view path, kal_dir* out);
 // be that file.
 int open_file(kal_dir in, std::string_view name, kal::fs::open_flags flags, kal_file* out);
 
+// Has the directory of that name in `in` be one its owner may look into and change, where the system has a way to say so.
+int open_up(kal_dir in, std::string_view name);
+
 }  // namespace luban::xfs::names
 
 module :private;
+
+import luban.xfs.optional;
 
 namespace luban::xfs::names {
 
@@ -62,17 +67,23 @@ bool may_be_going(int condition, int tries) {
 }
 
 // A directory beneath which a name is what has it (KAL_DIR_NO_RESOLVE of openkal 0.27.6, by its number: this is built with an earlier one
-// as well). Nothing where there is none such here.
+// as well). Its handle is zero where there is none such here.
 constexpr kal_uintptr kNoResolve = kal_uintptr{1} << 3;
-std::optional<int> opened_as_it_is(kal_dir in, std::string_view name, fs::open_flags flags, kal_file* out) {
+kal_dir as_it_is(kal_dir in) {
     static std::atomic<bool> known {true};
-    if (!known) return std::nullopt;
+    if (!known) return {};
     const kal_dir_rights rights {sizeof(kal_dir_rights), 0, kNoResolve, {}};
     kal_dir walked {};
     if (const int e = kal_fs_dir_attenuate(in, &rights, &walked)) {
         if (e == kal_err_invalid) known = false;    // the position is not known
-        return std::nullopt;
+        return {};
     }
+    return walked;
+}
+
+std::optional<int> opened_as_it_is(kal_dir in, std::string_view name, fs::open_flags flags, kal_file* out) {
+    const auto walked = as_it_is(in);
+    if (walked.h == 0) return std::nullopt;
     int e = fs::open_file(walked, name.data(), name.size(), flags, out);
     fs::close(walked);
     if (e == kal_ok) {
@@ -161,6 +172,16 @@ int open_file(kal_dir in, std::string_view name, fs::open_flags flags, kal_file*
         if (e != kal_ok) return e;
     }
     return kal_err_exists;
+}
+
+int open_up(kal_dir in, std::string_view name) {
+    const auto set = optional::set_writable();
+    if (set == nullptr) return kal_err_not_supported;
+    const auto walked = as_it_is(in);
+    if (walked.h == 0) return kal_err_not_supported;
+    const int e = set(walked, name.data(), name.size(), 1);
+    fs::close(walked);
+    return e;
 }
 
 }  // namespace luban::xfs::names
