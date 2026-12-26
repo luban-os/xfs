@@ -86,6 +86,9 @@ differs from what was last recorded is looked at once; any other, until two look
 The files of a working directory that is a copy, and of a laid out version, are not flushed: they are made
 from what the store holds. After a loss of power a working directory made shortly before may hold files that
 are short or empty, which a commit would record as changes; discarding it and deriving again restores them.
+In one kept apart, what was written in the last seconds may be short or empty after a loss of power, also where a program
+flushed it: the environment does not state that a flush there reaches the device (`KAL_FS_PROP_DURABLE_FLUSH`). A
+commit flushes what it takes, and what it took outlasts a loss of power.
 A laid out version made before the store was opened is checked against the version before it is used again,
 and what is short or missing is laid again.
 
