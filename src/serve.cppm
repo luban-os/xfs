@@ -78,7 +78,7 @@ enum Op : std::uint32_t {
 enum Errno : int {
     e_perm = 1, e_noent = 2, e_io = 5, e_badf = 9, e_again = 11, e_nomem = 12, e_acces = 13, e_busy = 16,
     e_exist = 17, e_xdev = 18, e_notdir = 20, e_isdir = 21, e_inval = 22, e_nfile = 23, e_notty = 25, e_nospc = 28, e_rofs = 30,
-    e_nametoolong = 36, e_nosys = 38, e_notempty = 39, e_loop = 40, e_proto = 71, e_opnotsupp = 95
+    e_nametoolong = 36, e_nosys = 38, e_notempty = 39, e_loop = 40, e_proto = 71, e_opnotsupp = 95, e_stale = 116
 };
 
 struct InHeader {
@@ -210,6 +210,10 @@ constexpr std::uint32_t kAsyncRead = 1, kBigWrites = 32, kAutoInvalidate = 1u <<
 // The client goes on without a handle when an opening is answered "not done here".
 constexpr std::uint32_t kNoOpenSupport = 1u << 17, kNoOpendirSupport = 1u << 24;
 constexpr std::uint32_t kForGood = 1'000'000'000;    // seconds an unchanging answer holds
+// And the name of a directory in one that changes. A path is walked by the client name by name, and each would be a request. What a
+// directory's node is said to be is asked each time, and answered of what has the name then: a client that has not heard yet that another
+// directory is there, or none, is told by what it asks of it.
+constexpr std::uint32_t kAWhile = 1;
 constexpr std::uint64_t kRoot = 1;
 constexpr std::size_t kNameLimit = 255;
 constexpr std::size_t kHandles = 1 << 20;            // open handles, and files kept for names that went
@@ -713,7 +717,8 @@ struct Server::State {
         }
         // What is at the top of several directories may go at any time: it is asked about again.
         const std::uint64_t valid = options.unchanging && !made_up(parent) ? kForGood : 0;
-        return with(EntryOut{id, 0, valid, valid, 0, 0, attr_of(info, id)});
+        const std::uint64_t named = valid == 0 && info.kind == kal_node_directory && !made_up(parent) ? kAWhile : valid;
+        return with(EntryOut{id, 0, named, valid, 0, 0, attr_of(info, id)});
     }
 
     // --- forgetting ---------------------------------------------------------------------------------
@@ -919,6 +924,9 @@ struct Server::State {
             const auto now = node_now(header.node);
             if (now.error) return fault(now.error);
             info = now.info;
+            // Something of another kind has the name by now: the client is to ask for the name again.
+            const std::lock_guard held {table};
+            if (const auto node = nodes.find(header.node); header.node != kRoot && node != nodes.end() && node->second.kind != info.kind) return fault(e_stale);
         }
         bool shared = false;
         if (several) {

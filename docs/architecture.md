@@ -115,6 +115,7 @@ that needs the same is given another of the same contents.
 | Contents, trees, version, then the name | an end at any step leaves every name at a whole version | repair |
 | A conflict is a value beside a whole tree | every side can still be had | markers in files |
 | The caller gives other contents for files (`Filter`) | the originals are nowhere the branch reaches | hiding reads |
+| A server lets a client keep a directory's name for a second, and nothing else of what may change | a path is walked name by name, and each would be a request; what has the name then is what answers | keeping nothing, or files' names too |
 | Ask what the volume does, never which system | one image runs on every system | `#ifdef` |
 
 The store's format and the order of writing are in [store.md](store.md), costs in [measurements.md](measurements.md).

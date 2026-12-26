@@ -18,7 +18,7 @@ enum : std::uint32_t {
     kCreate = 35, kBatchForget = 42, kRename2 = 45
 };
 constexpr int kIsDirectory = 21;
-constexpr int kNoEntry = 2, kBadHandle = 9, kExists = 17, kAcrossVolumes = 18, kNotDirectory = 20, kInvalid = 22, kNotEmpty = 39,
+constexpr int kStale = 116, kNoEntry = 2, kBadHandle = 9, kExists = 17, kAcrossVolumes = 18, kNotDirectory = 20, kInvalid = 22, kNotEmpty = 39,
               kReadOnly = 30, kNameTooLong = 36, kLoop = 40, kNoSystem = 38, kPermission = 1;
 constexpr std::uint64_t kRoot = 1;
 // What a client offers in INIT: to go on without a handle for a file, and for a directory.
@@ -284,6 +284,20 @@ UTest Xfs__ADirectoryIsReadAndWrittenThroughRequests{"Xfs.ADirectoryIsReadAndWri
     expect(eq(guest.remove(kUnlink, kRoot, "moved"), 0));
     expect(eq(guest.getattr(file.node).error, kNoEntry));
     expect(!there(shared.get(), "moved"));
+
+    // The name of a directory holds for a second, and of nothing else: whoever is beside this client changes both.
+    write(shared.get(), "beside/one", "first");
+    const auto beside = guest.lookup(kRoot, "beside");
+    const auto one    = guest.lookup(beside.node, "one");
+    expect(eq(beside.valid, std::uint64_t{1}) && eq(one.valid, std::uint64_t{0}) && eq(get64(guest.getattr(beside.node).body, 0), std::uint64_t{0}));
+    remove(shared.get(), "beside");
+    expect(eq(guest.getattr(beside.node).error, kNoEntry) && eq(guest.lookup(beside.node, "one").error, kNoEntry));
+    write(shared.get(), "beside/one", "of another");
+    expect(guest.content(guest.lookup(beside.node, "one").node) == std::string{"of another"}) << "what has the name now";
+    remove(shared.get(), "beside");
+    write(shared.get(), "beside", "a file");
+    expect(eq(guest.getattr(beside.node).error, kStale) && eq(guest.lookup(beside.node, "one").error, kNotDirectory));
+    expect(guest.content(guest.lookup(kRoot, "beside").node) == std::string{"a file"});
 
     if (can_link(shared.get())) {
         const auto link = entry_of(guest.ask(kSymlink, kRoot, named("to") + named("out/kept/note")));
