@@ -155,6 +155,9 @@ The CI gate (`mtest gate`) fails when a requirement of `tests/ledgers/requiremen
 - Kept apart: an overlay on Linux (some volumes), a clone on macOS (APFS); Windows copies every branch.
 - A program started with a branch kept apart as its directory cannot ask for that directory's path on Linux
   (`getcwd` fails): the handle has no name there.
+- What a client of a server makes for its owner alone (`0600`, `0700`), or says to be so, is told back to it as that for as
+  long as the server is there: `ssh`, `gpg` and databases look. On the volume it has the rights of any new file, and
+  no other permission is kept.
 - Of several served directories, a symbolic link is answered as it is: a client resolves a relative one in its own
   tree, where another of them lies beside. What a client has cached of a removed one stays in its cache.
 - On Windows the volume records no right to execute: a file keeps the one xfs last knew.

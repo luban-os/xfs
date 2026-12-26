@@ -428,6 +428,28 @@ struct Listed {
     std::uint32_t type;
 };
 
+// What was made, or said since, to be for its owner alone. No volume is asked for that through openkal, and programs that keep keys or
+// data look whether it is so: it is told back to them for as long as the directory is served.
+class Private {
+public:
+    void said(const kal_node_info& info, std::uint32_t mode) {
+        const auto one = identity_of(info);
+        if (one == Identity{}) return;
+        const std::lock_guard guard {lock_};
+        if ((mode & 077) != 0) all_.erase(one);
+        else if (all_.size() < kPrivate) all_.insert(one);
+    }
+    bool is(const kal_node_info& info) const {
+        const std::lock_guard guard {lock_};
+        return !all_.empty() && all_.contains(identity_of(info));
+    }
+
+private:
+    static constexpr std::size_t kPrivate = 1 << 16;
+    mutable std::mutex lock_;
+    std::set<Identity> all_;
+};
+
 struct Handle {
     std::uint64_t       node { 0 };
     bool                writable { false };
@@ -450,6 +472,7 @@ struct Server::State {
     std::unordered_map<std::uint64_t, Handle>                     handles;
     Recent<Held>                                                  open_files;
     Recent<HeldDirectory>                                         open_directories;
+    Private       owners;
     std::uint64_t next_node { kRoot + 1 };
     std::uint64_t next_handle { 1 };
     std::size_t   pinned { 0 };
@@ -688,6 +711,7 @@ struct Server::State {
         out.mode = info.kind == kal_node_directory ? 040755u
                  : info.kind == kal_node_link      ? 0120777u
                                                    : (run ? 0100755u : 0100644u);
+        if (owners.is(info)) out.mode &= ~077u;
         out.nlink = info.kind == kal_node_directory ? 2 : 1;
         out.uid = options.user, out.gid = options.group, out.blksize = 4096;
         return out;
@@ -958,6 +982,7 @@ struct Server::State {
             const int run = (asked.mode & 0111) ? 1 : 0;
             if (const int e = kal_fs_set_executable_at(now.in->dir, now.name.data(), now.name.size(), run)) return fault(errno_of(e));
         }
+        if ((asked.valid & kSetMode) && !now.error) owners.said(now.info, asked.mode);
         if ((asked.valid & (kSetMtime | kSetMtimeNow)) && !is_link) {
             const auto ns = (asked.valid & kSetMtimeNow) ? static_cast<std::uint64_t>(std::chrono::duration_cast<
                                 std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count())
@@ -1016,8 +1041,8 @@ struct Server::State {
         return with(OpenOut{handle, options.unchanging ? kKeepCache : 0, 0});
     }
 
-    // Makes a name that is not there: a file, a directory or a link.
-    Reply made(const InHeader& header, const std::optional<std::string>& name,
+    // Makes a name that is not there: a file, a directory or a link. `mode`: whom a new one is for.
+    Reply made(const InHeader& header, const std::optional<std::string>& name, std::optional<std::uint32_t> mode,
                const std::function<int(kal_dir in, const std::string& name)>& make) {
         if (!writable_allowed()) return fault(e_rofs);
         const auto at = child(header.node, name);
@@ -1025,6 +1050,7 @@ struct Server::State {
         if (const int e = make(at.in->dir, at.name)) return fault(errno_of(e));
         kal_node_info info;
         if (const int e = look(at.in->dir, at.name, info)) return fault(errno_of(e));
+        if (mode) owners.said(info, *mode);
         return entry_of(header.node, *name, info);
     }
 
@@ -1049,7 +1075,7 @@ struct Server::State {
         if (!in.take(asked)) return fault(e_inval);
         const std::unique_lock guard {names};
         const auto name = in.text(kNameLimit + 1);
-        auto reply = made(header, name, [&](kal_dir in, const std::string& one) {
+        auto reply = made(header, name, asked.mode, [&](kal_dir in, const std::string& one) {
             return create_file(in, one, asked.mode, (asked.flags & 0200) != 0);    // O_EXCL
         });
         if (reply.error) return reply;
@@ -1070,21 +1096,21 @@ struct Server::State {
         if (header.opcode == Op::mkdir) {
             MkdirIn asked;
             if (!in.take(asked)) return fault(e_inval);
-            return made(header, in.text(kNameLimit + 1),
+            return made(header, in.text(kNameLimit + 1), asked.mode,
                         [](kal_dir to, const std::string& name) { return kal_fs_mkdir(to, name.data(), name.size()); });
         }
         if (header.opcode == Op::mknod) {
             MknodIn asked;
             if (!in.take(asked)) return fault(e_inval);
             if ((asked.mode & 0170000) != 0100000 && (asked.mode & 0170000) != 0) return fault(e_perm);
-            return made(header, in.text(kNameLimit + 1),
+            return made(header, in.text(kNameLimit + 1), asked.mode,
                         [&](kal_dir to, const std::string& name) { return create_file(to, name, asked.mode, true); });
         }
         const auto name = in.text(kNameLimit + 1);
         const auto target = in.text(4096);
         if (!target || target->empty()) return fault(e_inval);
         if (!kal::fs::has(volume_of(header.node), kal::fs::make_links)) return fault(e_perm);
-        return made(header, name, [&](kal_dir to, const std::string& one) {
+        return made(header, name, std::nullopt, [&](kal_dir to, const std::string& one) {
             return kal_fs_link_create(to, one.data(), one.size(), target->data(), target->size(), 0);
         });
     }
@@ -1098,7 +1124,7 @@ struct Server::State {
         const auto from = node_now(asked.node);
         if (from.error) return fault(from.error);
         if (!kal::fs::has(volume_of(header.node), kal::fs::hard_links)) return fault(e_perm);
-        return made(header, name, [&](kal_dir to, const std::string& one) {
+        return made(header, name, std::nullopt, [&](kal_dir to, const std::string& one) {
             return kal_fs_hard_link(from.in->dir, from.name.data(), from.name.size(), to, one.data(), one.size());
         });
     }

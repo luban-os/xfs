@@ -143,9 +143,9 @@ struct Guest {
         const auto answer = ask(kCreate, parent, body);
         return {entry_of(answer), get64(answer.body, 128)};
     }
-    Entry mkdir(std::uint64_t parent, std::string_view name) {
+    Entry mkdir(std::uint64_t parent, std::string_view name, std::uint32_t mode = 0755) {
         std::string body;
-        u32(body, 0755), u32(body, 0);
+        u32(body, mode), u32(body, 0);
         return entry_of(ask(kMkdir, parent, body + named(name)));
     }
     int remove(std::uint32_t opcode, std::uint64_t parent, std::string_view name) {
@@ -270,6 +270,14 @@ UTest Xfs__ADirectoryIsReadAndWrittenThroughRequests{"Xfs.ADirectoryIsReadAndWri
     expect(eq(node(shared.get(), "out/new").executable, has));
     expect(eq(get32(guest.setattr(file.node, 1, 0, 0, 0100644).body, 76), plain));
     expect(eq(guest.setattr(file.node, 2).error, 0)) << "the owner it already has";
+
+    // For its owner alone, as it was made or said: a key, a database's directory. It holds by any name and until something else is said.
+    const auto key = guest.create(made.node, "key", 1, 0100600).first, home = guest.mkdir(made.node, "home", 0700);
+    expect(eq(key.mode, plain & ~077u) && eq(home.mode, 040700u));
+    expect(eq(guest.rename(made.node, "key", home.node, "id"), 0) && eq(guest.lookup(home.node, "id").mode, plain & ~077u));
+    expect(eq(get32(guest.setattr(key.node, 1, 0, 0, 0100644).body, 76), plain));
+    expect(eq(get32(guest.setattr(key.node, 1, 0, 0, 0100400).body, 76), plain & ~077u));
+    expect(eq(guest.remove(kUnlink, home.node, "id"), 0) && eq(guest.remove(kRmdir, made.node, "home"), 0));
 
     // Names moved and removed.
     expect(eq(guest.rename(made.node, "new", kRoot, "moved"), 0));
