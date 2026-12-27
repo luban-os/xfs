@@ -43,6 +43,24 @@ record or commit that finds a change looks until two looks agree and writes the 
 first version of a scope is laid out in full; and once after a store is opened, the laid out version under the next
 layer is looked at file by file, on several threads (the row of the store newly opened, measured later on the same computer).
 
+## Merges people made
+
+The merges in the histories of cargo, helix, rustup, tauri, npm, babel, poetry, bat, html5ever and mdBook in which both sides
+changed the same JSON, TOML or lock file: 1,842 files. Each was joined by its lines (`git merge-file`) and by what it says
+([plugins/data](../plugins/data/)), and what came of it compared with what was committed, as the format reads it.
+
+| Files | by line: the same, another, not readable, asks | by what they say: the same, another, not readable, asks |
+|---|---|---|
+| `*.json` | 342, 1, 0, 499 | 401, 13, 0, 428 |
+| `*.toml` | 430, 2, 2, 272 | 477, 14, 0, 215 |
+| `Cargo.lock` | 223, 2, 0, 57 | 225, 5, 0, 52 |
+| `package-lock.json`, `poetry.lock` | 3, 0, 0, 8 | 3, 0, 0, 8 |
+
+"Another" is where people took what neither side had, or what one of the two had changed: so in all 27 of the JSON and TOML
+files, as a second program tells that reads the three as data, and in the five package lists, which were read one by one. The
+comparison is what found three defects of the plugin that cases made by hand and by chance had not: a table that went to
+another item, a package whose version is part of its name, and a dependency kept twice.
+
 ## How to repeat it
 
 ```bash
@@ -51,3 +69,6 @@ mcpp test --profile release bench --message-format json    # each case states it
 
 The cases are in `tests/bench/bench.cpp`, with 2,000 files so that they end in a few seconds with every run of
 the tests; `kFiles` there is the number of files.
+
+Of merges: a directory with one for each (`base`, `ours`, `theirs`, `result`, `git`, `about`), and the image of
+`plugins/data/tests/test_merges.cpp` started with `XFS_MERGES=<directory>`.

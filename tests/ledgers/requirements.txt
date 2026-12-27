@@ -146,3 +146,10 @@ XFS-SERVE-UNCHANGING
 # small objects are kept many to a file, waited for once; a file not wholly written holds nothing, and one
 # little of which is wanted is written anew, never while it is read
 XFS-STORE-PACKS
+
+# versions go from one store to another as one row of bytes, without what the other has; what comes is checked, and a row
+# that is cut, changed or lacks something names nothing
+XFS-BUNDLE
+
+# whoever knows what a file is says how two versions of it are made one; where they do not, it is by line
+XFS-MERGE-JOIN

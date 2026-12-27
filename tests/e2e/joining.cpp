@@ -834,3 +834,39 @@ UTest Xfs__AWritingThatFailsLeavesEveryName{"Xfs.AWritingThatFailsLeavesEveryNam
     expect(there(project.get(), "a"));
     for (const auto& [path, what] : shape(project.get())) expect(!path.starts_with(".xfs-writing")) << path;
 }};
+
+// Whoever knows a file says what comes of it, before anybody looks at its lines.
+UTest Xfs__WhoeverKnowsAFileSaysHowItIsJoined{"Xfs.WhoeverKnowsAFileSaysHowItIsJoined", tag{"merge"}, clause{"XFS-MERGE-JOIN"}, [] {
+    World w;
+    const auto put = [&](std::string_view list, std::string_view text, std::string_view one) {
+        write(w.project.get(), "list", list), write(w.project.get(), "text", text), write(w.project.get(), "one", one);
+        return w.record();
+    };
+    const auto base = put("a\n", "1\n2\n3\n", "x\n"), ours = put("a\nb\n", "ONE\n2\n3\n", "mine\n"), theirs = put("a\nc\n", "1\n2\nTHREE\n", "x\n");
+    Lines asked;
+    xfs::Settled settled;
+    settled.join = [&](const xfs::Sides& s) -> xfs::Joined {
+        asked.emplace_back(s.path);
+        if (s.path != "list") return {};
+        expect(s.base == "a\n" && s.ours == "a\nb\n" && s.theirs == "a\nc\n");
+        return s.prefer == xfs::Prefer::neither ? xfs::Joined{xfs::Joins::joined, "a\nb\nc\n"} : xfs::Joined{xfs::Joins::clash, {}};
+    };
+    const auto text_of = [&](const xfs::Merged& merged, std::string_view path) {
+        auto at = must(w.scope.derive(merged.version, "look"));
+        auto text = read(at.directory(), path);
+        at = xfs::WorkingDirectory{};
+        must(w.scope.drop("look"));
+        return text;
+    };
+    // By line `list` is a conflict; and what only one side changed nobody is asked about.
+    expect(said(must(w.scope.merge(base, ours, theirs, "m")).conflicts) == Lines{"contents: list"});
+    const auto joined = must(w.scope.merge(base, ours, theirs, "m", settled));
+    expect(joined.conflicts.empty() && asked == Lines{"list", "text"});
+    expect(text_of(joined, "list") == "a\nb\nc\n" && text_of(joined, "text") == "ONE\n2\nTHREE\n");
+    // They do not join: a conflict, though by line they would; and with a side that is preferred, by line.
+    settled.join = [](const xfs::Sides&) -> xfs::Joined { return {xfs::Joins::clash, {}}; };
+    expect(said(must(w.scope.merge(base, ours, theirs, "m", settled)).conflicts) == Lines{"contents: list", "contents: text"});
+    settled.prefer = xfs::Prefer::theirs;
+    const auto chosen = must(w.scope.merge(base, ours, theirs, "m", settled));
+    expect(chosen.conflicts.empty() && text_of(chosen, "list") == "a\nc\n" && text_of(chosen, "text") == "ONE\n2\nTHREE\n");
+}};

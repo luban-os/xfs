@@ -8,3 +8,17 @@ import openkal.*
 depend mcpplibs.*
 depend openkal
 depend openkal-*
+# The plugins are packages of their own: what one is built of is in no other package.
+in merging
+import openlifa.*
+import openidl
+depend openlifa.*
+in plugins
+import luban.xfs.*
+import openkal.plugin
+import nlohmann.*
+import tomlplusplus
+depend luban.xfs-merging
+depend openkal-plugin
+depend marzer.tomlplusplus
+depend nlohmann.json

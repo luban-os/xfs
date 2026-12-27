@@ -184,3 +184,19 @@ the one that has its name there; a file is opened the same way, by the system in
 Two things are done by a name alone, between a look at it and a look after: the right to execute is given so everywhere,
 and on Windows a new file is made so, also where a link leads to nothing. Whoever puts a link there in between has a file
 elsewhere that may be executed, or an empty one, and nothing written into it.
+
+## A bundle
+
+Versions on their way from one store to another: text lines, and after each line of an object its bytes.
+
+```
+luban-xfs-bundle 1
+holds <version>              one line for each version that was asked for
+<o|t|v> <id> <length>        a content, a tree or a version, and its bytes; what something names comes before it
+end <objects>
+```
+
+Whoever writes it leaves out what the other store is said to have: those versions, the ones before them, and what they hold.
+Whoever takes it says how many bytes it may have at most, computes every id again, and refuses a bundle in which an object
+is not what its name says, something named is neither in it nor in the store, or anything comes after the end. The objects
+that came before that was seen stay without a name, and the next `collect` removes them.

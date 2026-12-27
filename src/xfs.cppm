@@ -16,4 +16,5 @@ export import luban.xfs.laid;         // a version laid out to be read
 export import luban.xfs.work;         // a branch being worked on
 export import luban.xfs.merge;        // two versions made one
 export import luban.xfs.writeback;    // a version written into a directory
+export import luban.xfs.bundle;       // versions as one row of bytes
 export import luban.xfs.store;        // a store and its scopes

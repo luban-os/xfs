@@ -30,7 +30,7 @@ history and are imported by their names.
 ```
 store
 work, merge, disk
-laid, writeback, pack
+laid, writeback, pack, bundle
 record
 history, compare
 storage, tree, rules
@@ -47,6 +47,7 @@ openkal
 | `merge`, `writeback` | two versions made one; a version written into a directory | record, history, rules |
 | `record` | what a directory holds now (`snapshot`) | history |
 | `history`, `compare`, `rules` | versions and names that move; what differs; which paths count | storage, tree |
+| `bundle` | versions with all they hold as one row of bytes, written and taken | history |
 | `storage`, `disk`, `pack` | where objects are kept: the interface and memory; a directory; packs | files, content |
 | `files`, `tree`, `content`, `error` | names beneath a directory; the data; failures | names, openkal |
 | `names` | opening by name from directory to directory, never through a link | openkal |
@@ -59,7 +60,10 @@ openkal
 3. `WorkingDirectory::commit` records what changed and moves the branch; `changes()` only lists it.
 4. `Scope::merge` (`merge_trees`) joins two versions over their base, by file, and by line (`merge_lines`) in text
    files of at most 8 MiB. Conflicts are listed with all three sides, and the merged tree has ours. A side that is
-   preferred decides the lines and files both changed, and no others.
+   preferred decides the lines and files both changed, and no others. A caller may give a function that is asked first
+   (`Settled::join`): it makes the file of the three, says that it does not join, or that it does not know it, and then the
+   lines decide. [`merging`](../merging/) describes that function as an interface for plugins, and
+   [`plugins/data`](../plugins/data/) is one; xfs itself opens no plugin.
 5. `Scope::write_back` records what the target holds, then refuses, changing nothing, if a path that has to change
    is not as expected. New files are staged inside the directory and renamed into place. Which files are moved out of
    the way for that is written down first, and `put_right` gives them their names back where the writing was ended
@@ -71,6 +75,9 @@ openkal
    older than `age`, take no more than `bytes` together, nor than `of_free_percent` of what the volume has free without
    them, the least lately used going first. xfs has no limits of its own: without them nothing is kept. `Store::laid_out` says what there is
    and what would stay, removing nothing.
+7. `Scope::bundle` writes versions, the ones before them and all they hold as one row of bytes, without what the other
+   store is said to have. `Scope::unbundle` takes at most so many bytes, checks every object against its name and that
+   nothing it names is missing, and only then gives a version a name. Whoever carries the bytes is not xfs's matter.
 
 A file that whoever records may not read is left out of the version, and noted.
 
@@ -120,6 +127,7 @@ that needs the same is given another of the same contents.
 | A layer over the last full version | laying out costs what changed, and a branch over it is as any other | layers on layers |
 | Contents, trees, version, then the name | an end at any step leaves every name at a whole version | repair |
 | A conflict is a value beside a whole tree | every side can still be had | markers in files |
+| What a file says is judged by a function the caller gives | a list of packages has more sense than its lines, and formats come and go; the function has bytes and gives bytes | formats known to xfs |
 | The caller gives other contents for files (`Filter`) | the originals are nowhere the branch reaches | hiding reads |
 | What is removed is opened up for its owner first where that is refused | a language closes its cache of what it fetched, and a run's directory could never be removed | leaving it, and saying so |
 | A server lets a client keep a directory's name for a second, and nothing else of what may change | a path is walked name by name, and each would be a request; what has the name then is what answers | keeping nothing, or files' names too |
@@ -142,6 +150,8 @@ The CI gate (`mtest gate`) fails when a requirement of `tests/ledgers/requiremen
 | What the caller has kept stays within its limits, and nothing in use goes | `XFS-KEEP`, `tests/e2e/layering.cpp` |
 | A program works in a branch over a layer | `XFS-LAYER-PROGRAM`, `tests/e2e/layering.cpp` |
 | A link put in the way leads nowhere outside | `XFS-NO-WAY-OUT`, `tests/e2e/leading.cpp` |
+| What came in a bundle is what was sent, or nothing has a name | `XFS-BUNDLE`, `tests/e2e/bundling.cpp` |
+| Whoever knows a file joins it, and lines decide where nobody does | `XFS-MERGE-JOIN`, `tests/e2e/joining.cpp`; the plugin's own cases, `plugins/data/tests/` |
 | Collecting removes nothing that is needed | `XFS-COLLECT`, `tests/e2e/joining.cpp` |
 | Layers, dependencies, no platform code | `tools/lint.py` |
 

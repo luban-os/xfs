@@ -1,0 +1,29 @@
+# xfs-data (README.md): a plugin of xfs, one image for every system.
+[package]
+namespace   = "luban"
+name        = "xfs-data"
+version     = "0.1.0"
+description = "Two versions of a JSON or TOML file, or of a list of packages, made one by what they say"
+license     = "Apache-2.0"
+repo        = "https://github.com/luban-os/xfs"
+
+[targets.xfs-data]
+kind = "shared"
+
+[build]
+sources = ["src/*.cppm", "src/provides.cpp"]
+
+[test]
+discover = ["tests/*.cpp"]
+
+[dependencies]
+luban.xfs-merging    = { path = "../../merging" }
+openkal-plugin       = "0.10.2"
+marzer.tomlplusplus  = "3.4.0"
+
+[target.'cfg(os = "openkal")']
+platform = "openkal-platform@0.34.1"
+
+[dev-dependencies]
+mcpplibs.mtest = "0.11.6"
+nlohmann.json  = "3.12.0"
