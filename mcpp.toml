@@ -7,6 +7,10 @@ description = "The versions of a directory: record, branch, list what changed, m
 license     = "Apache-2.0"
 repo        = "https://github.com/luban-os/xfs"
 
+# The interface of whoever joins the files it knows, for those that depend on it alone.
+[workspace]
+members = ["merging"]
+
 [workspace.package]
 mcpp = ">=2026.12.13.1"
 
