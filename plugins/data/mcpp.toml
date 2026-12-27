@@ -11,7 +11,9 @@ repo        = "https://github.com/luban-os/xfs"
 kind = "shared"
 
 [build]
-sources = ["src/*.cppm", "src/provides.cpp"]
+sources     = ["src/*.cppm", "src/provides.cpp"]
+# It is handed out as one file, which has its libraries in it and is called by messages.
+cxx_runtime = "self-contained"
 
 [test]
 discover = ["tests/*.cpp"]
