@@ -307,7 +307,8 @@ E2E Xfs__WhatAnotherHoldsIsLeftOutAndSaid{"Xfs.WhatAnotherHoldsIsLeftOutAndSaid"
     const auto said = other->read_output();
     expect(fatal(said && said->starts_with("has it"))) << said.value_or("");
     const auto recorded = must(scope.record(project.get(), "r"));
-    expect(other->write("\n") && other->wait());
+    other->close_input();    // what it waits for
+    expect(other->wait_for(std::chrono::minutes{1}).value_or(std::nullopt).has_value());
     expect(eq(recorded.notes.size(), std::size_t{1}) && recorded.notes.front().path == "out/held");
     const auto work = must(scope.derive(recorded.version, "agent"));
     expect(there(work.directory(), "a") && !there(work.directory(), "out/held"));
