@@ -77,7 +77,7 @@ Result<Snapshot> snapshot(History& history, kal_dir directory, const Classify& c
                           const Effort& effort = {});
 
 // Whether what could not be read is gone, or something else by now. A directory that was removed while it is open refuses,
-// on some systems, whatever is asked of it: then it has no name any more.
+// on some systems, whatever is asked of it, and a file is held by whoever removes it: then it has no name any more.
 bool is_gone(kal_dir top, std::string_view path, const Error& why);
 
 // Whether a time is too near to `now` for two writes within it to be told apart by it.
@@ -92,6 +92,10 @@ namespace luban::xfs {
 namespace {
 
 constexpr std::string_view kUnreadable = "may not be read: not recorded";
+
+// Whether a name that is there is kept from this program: it may not be read, or another program holds it for itself, which only some
+// systems have.
+bool is_kept_from_us(const Error& why) { return why.cause == Cause::not_allowed || why.cause == Cause::busy; }
 
 // How many threads look through the directories of one directory.
 constexpr std::size_t kLookers = 16;
@@ -137,7 +141,7 @@ Result<void> look_into(kal_dir directory, const std::string& at, const Classify&
     const auto in    = open_directory(directory, at);
     const auto names = in ? list(*in, at) : Result<Names>{std::unexpected(in.error())};
     // Gone since it was listed above, or something else by now: another pass will see.
-    if (!names && !at.empty() && names.error().cause == Cause::not_allowed && !is_gone(directory, at, names.error())) {
+    if (!names && !at.empty() && is_kept_from_us(names.error()) && !is_gone(directory, at, names.error())) {
         out.closed.push_back(at);
         return {};
     }
@@ -286,14 +290,27 @@ class In {
 public:
     In(kal_dir top, std::string_view directory) : top_(top), directory_(directory) {}
     bool gone(std::string_view path, const Error& why) const { return is_gone(top_, path, why); }
-    // A file of it, by its whole path.
+    // A file of it, by its whole path. What is being removed, or looked through as it was just written, is held by another for a
+    // moment on some systems: it is asked for again.
     Result<File> file(std::string_view path) {
         if (!opened_) {
             auto opened = open_directory(top_, directory_);
             if (!opened) return std::unexpected(opened.error());
             opened_ = std::move(*opened);
         }
-        return File::open(opened_.get(), path.substr(directory_.empty() ? 0 : directory_.size() + 1), kal::fs::open::read);
+        for (int asked = 1;; ++asked) {
+            auto opened = File::open(opened_.get(), path.substr(directory_.empty() ? 0 : directory_.size() + 1), kal::fs::open::read);
+            if (opened || opened.error().cause != Cause::busy || asked == 20) return opened;
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
+    }
+    // Whether it is the file that is kept from this program: read through once more, and nothing done with it.
+    bool is_kept(std::string_view path) {
+        auto opened = file(path);
+        if (!opened) return is_kept_from_us(opened.error());
+        std::vector<std::byte> piece(1 << 17);
+        while (true)
+            if (const auto n = opened->read(piece); !n || *n == 0) return !n && is_kept_from_us(n.error());
     }
 
 private:
@@ -351,7 +368,7 @@ Result<Copied> copy(History& history, In& in, const std::string& path, const Inf
     if (!stored) {
         if (in.gone(path, stored.error())) return Copied{{}, true};
         // It is the file that may not be read, and not the store that may not be written.
-        if (const auto again = in.file(path); !again && again.error().cause == Cause::not_allowed) return Copied{.cached = {}, .closed = true};
+        if (is_kept_from_us(stored.error()) && in.is_kept(path)) return Copied{.cached = {}, .closed = true};
         return std::unexpected(stored.error());
     }
     Copied out {{stored->size, info.modified_ns, info.changed_ns, info.identity, info.modified_ns, right, stored->id}};
@@ -527,7 +544,7 @@ bool as_remembered(const Look& look_, const Known& before) {
 }  // namespace
 
 bool is_gone(kal_dir top, std::string_view path, const Error& why) {
-    if (why.cause != Cause::not_allowed) return why.cause == Cause::not_found || why.cause == Cause::exists;
+    if (!is_kept_from_us(why)) return why.cause == Cause::not_found || why.cause == Cause::exists;
     const auto now = look(top, path);
     return now && now->node == Node::absent;
 }

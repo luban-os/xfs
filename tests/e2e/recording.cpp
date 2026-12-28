@@ -3,6 +3,8 @@ import std;
 import luban.xfs;
 import luban.xfs.test.support;
 import openkal.time;
+import mcpplibs.os.fs;
+import mcpplibs.os.process;
 import mcpplibs.mtest;
 
 using namespace mcpplibs::mtest;
@@ -276,6 +278,41 @@ E2E Xfs__AFileThatGoesWhileItIsReadIsNotInTheRecord{"Xfs.AFileThatGoesWhileItIsR
     }
     expect(eq(files, std::size_t{50})) << files;
     expect(!taken.listing.contains("d3"));
+}};
+
+// Another program has a file open for itself, as an editor has its database, which Windows lets it: the rest is recorded, and what is
+// left out is said.
+E2E Xfs__WhatAnotherHoldsIsLeftOutAndSaid{"Xfs.WhatAnotherHoldsIsLeftOutAndSaid", tag{"record"}, clause{"XFS-RECORD-REPORTS"}, [] {
+    const Dir project = scratch("project"), kept = scratch("store");
+    auto store = must(xfs::Store::open(kept.get()));
+    auto scope = must(store.scope("p"));
+    write(project.get(), "a", "a");
+    write(project.get(), "out/held", "of another program");
+    // What went while it was held is gone, and what is there is not.
+    const xfs::Error why {xfs::Cause::busy, "somebody else holds it"};
+    expect(xfs::is_gone(project.get(), "out/never", why) && !xfs::is_gone(project.get(), "out/held", why));
+
+    const std::filesystem::path shell {"C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"};
+    if (!std::filesystem::exists(shell)) skip("only Windows gives a program a file for itself");
+    const auto file = [] {
+        for (const auto& one : std::filesystem::recursive_directory_iterator{temp_dir()})
+            if (one.path().filename() == "held") return one.path();
+        return std::filesystem::path{};
+    }();
+    namespace os = mcpplibs::os;
+    auto other = os::process::process::spawn({.program = shell, .args = {"-NoProfile", "-Command", std::format(
+        "$f = [IO.File]::Open('{}', 'Open', 'ReadWrite', 'None'); [Console]::Out.WriteLine('has it'); [void][Console]::In.ReadLine()", os::fs::native(file))},
+        .in = os::process::stdio::pipe, .out = os::process::stdio::pipe, .err = os::process::stdio::output});
+    expect(fatal(other.has_value()));
+    const auto said = other->read_output();
+    expect(fatal(said && said->starts_with("has it"))) << said.value_or("");
+    const auto recorded = must(scope.record(project.get(), "r"));
+    expect(other->write("\n") && other->wait());
+    expect(eq(recorded.notes.size(), std::size_t{1}) && recorded.notes.front().path == "out/held");
+    const auto work = must(scope.derive(recorded.version, "agent"));
+    expect(there(work.directory(), "a") && !there(work.directory(), "out/held"));
+    // Once nobody has it, it is recorded.
+    expect(must(scope.record(project.get(), "r")).notes.empty());
 }};
 
 // Built by somebody else, or kept from whoever is here: the rest is recorded, and what is left out is said.
