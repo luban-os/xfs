@@ -1,0 +1,20 @@
+# The interface of whoever joins the files it knows (../docs/architecture.md), for whoever writes one and whoever runs it.
+[package]
+namespace   = "luban"
+name        = "xfs-merging"
+version     = "0.1.0"
+description = "How two versions of a file are made one by whoever knows what it is: an interface described by openidl"
+license     = "Apache-2.0"
+repo        = "https://github.com/luban-os/xfs"
+
+[targets.xfs-merging]
+kind = "lib"
+
+[build]
+sources = []
+
+[dependencies]
+openlifa.openidl = "0.2.1"
+
+[build-dependencies]
+openlifa.openidl-gen = "0.2.1"

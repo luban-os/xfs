@@ -6,6 +6,7 @@ export import luban.xfs.merge;
 export import luban.xfs.work;
 export import luban.xfs.writeback;
 export import luban.xfs.disk;
+export import luban.xfs.bundle;
 
 export namespace luban::xfs {
 
@@ -74,6 +75,10 @@ public:
     Result<std::optional<Version>> kept(std::string_view name);
     Result<void> release(std::string_view name);
     Result<std::vector<std::string>> keeps();    // the names versions are kept by
+    // Versions with all they hold as one row of bytes, for another store; what `has` names is there already. And one that came:
+    // its versions, which no branch holds yet, at most so many bytes.
+    Result<Bundled> bundle(std::span<const ContentId> holds, std::span<const ContentId> has, const Sink& out);
+    Result<Unbundled> unbundle(Source& from, std::uint64_t most);
     // The bytes of the contents an entry names, a piece at a time.
     Result<std::unique_ptr<Source>> content(const ContentId& id);
 
@@ -615,6 +620,16 @@ Result<std::optional<Version>> Scope::kept(std::string_view name) {
 }
 
 Result<void> Scope::release(std::string_view name) { return place_.history->storage().erase(under("kept", name)); }
+
+Result<Bundled> Scope::bundle(std::span<const ContentId> holds, std::span<const ContentId> has, const Sink& out) {
+    const std::shared_lock adding {place_.history->adding()};    // nothing of it is collected on the way
+    return write_bundle(*place_.history, holds, has, out);
+}
+
+Result<Unbundled> Scope::unbundle(Source& from, std::uint64_t most) {
+    const std::shared_lock adding {place_.history->adding()};
+    return read_bundle(*place_.history, from, most);
+}
 
 Result<std::unique_ptr<Source>> Scope::content(const ContentId& id) { return place_.history->content(id); }
 

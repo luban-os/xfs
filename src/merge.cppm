@@ -39,6 +39,20 @@ struct Conflict {
     std::optional<Entry> base, ours, theirs;
 };
 
+// Another way of making one of a file both sides changed than by its lines, which mean little in a list of packages: whoever
+// knows what the file is says what comes of it. It is asked first. `unknown`: it does not know the file, and it is made one by line.
+// `clash`: it does, and the two do not join; where a side is preferred they are made one by line, with that one's.
+struct Sides {
+    std::string_view path, base, ours, theirs;
+    Prefer           prefer { Prefer::neither };
+};
+enum class Joins : std::uint8_t { unknown, joined, clash };
+struct Joined {
+    Joins       how { Joins::unknown };
+    std::string text;
+};
+using Join = std::function<Joined(const Sides&)>;
+
 // What the caller decides by other means than a merge by file: names, each with all that is beneath it. Of two
 // that hold a path the longer decides; there is no conflict in any.
 struct Settled {
@@ -49,6 +63,7 @@ struct Settled {
     // For all the rest, where both changed the same: then that is no conflict. One is left all the same where the side that is
     // preferred has something else in the place of a directory, and the other put into that what this side never saw.
     Prefer                   prefer { Prefer::neither };
+    Join                     join {};
 };
 
 struct MergedTree {
@@ -174,6 +189,7 @@ bool same_thing(const Side& a, const Side& b) {
 struct Merging {
     History&              history;
     Prefer                prefer;
+    const Join&           by;
     Listing               out;
     std::vector<Conflict> conflicts;
 
@@ -182,7 +198,7 @@ struct Merging {
     }
 
     // Both changed the contents of one file differently.
-    Result<std::optional<Entry>> join(const Entry& base, const Entry& ours, const Entry& theirs) {
+    Result<std::optional<Entry>> join(const std::string& path, const Entry& base, const Entry& ours, const Entry& theirs) {
         if (base.size > kText || ours.size > kText || theirs.size > kText) return std::nullopt;
         const auto b = history.content_bytes(base.content);
         const auto o = history.content_bytes(ours.content);
@@ -190,10 +206,15 @@ struct Merging {
         if (!b) return std::unexpected(b.error());
         if (!o) return std::unexpected(o.error());
         if (!t) return std::unexpected(t.error());
-        if (!is_text(*b) || !is_text(*o) || !is_text(*t)) return std::nullopt;
-        const auto merged = merge_lines(*b, *o, *t, prefer);
-        if (merged.conflicts && prefer == Prefer::neither) return std::nullopt;
-        const auto stored = history.put_bytes(Shelf::contents, merged.text);
+        auto known = by ? by({path, *b, *o, *t, prefer}) : Joined{};
+        if (known.how == Joins::clash && prefer == Prefer::neither) return std::nullopt;
+        if (known.how != Joins::joined) {
+            if (!is_text(*b) || !is_text(*o) || !is_text(*t)) return std::nullopt;
+            auto merged = merge_lines(*b, *o, *t, prefer);
+            if (merged.conflicts && prefer == Prefer::neither) return std::nullopt;
+            known.text = std::move(merged.text);
+        }
+        const auto stored = history.put_bytes(Shelf::contents, known.text);
         if (!stored) return std::unexpected(stored.error());
         // Newer than both, and than what was built from either.
         return file_entry(stored->id, stored->size, now_ns(), ours.executable);
@@ -228,7 +249,7 @@ struct Merging {
         else if (had && ours->content == base->content) result = *theirs;
         else if (had && theirs->content == base->content) result = *ours;
         else if (had && ours->kind == Kind::file) {
-            auto joined = join(*base, *ours, *theirs);
+            auto joined = join(path, *base, *ours, *theirs);
             if (!joined) return std::unexpected(joined.error());
             result = *joined;
         }
@@ -386,7 +407,7 @@ Result<MergedTree> merge_trees(History& history, const ContentId& base, const Co
     std::set<std::string_view> paths;
     for (const auto* listing : {&*b, &*o, &*t})
         for (const auto& [path, _] : *listing) paths.insert(path);
-    Merging merging {history, settled.prefer, {}, {}};
+    Merging merging {history, settled.prefer, settled.join, {}, {}};
     const Deciding whose {settled};
     for (const auto view : paths) {
         const std::string path {view};
