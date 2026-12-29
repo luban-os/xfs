@@ -73,7 +73,7 @@ UTest Xfs__VersionsGoFromOneStoreToAnother{"Xfs.VersionsGoFromOneStoreToAnother"
     write(work.directory(), "src/a", "three\n");
     const auto third = must(work.commit("third")).version;
     const auto back  = bundled(there.scope, {third.id}, {second.id, xfs::ContentId::of("of nobody")});
-    expect(back.size() < 2000 && !back.contains("bbbb")) << back.size();
+    expect(back.size() < 2000 && !back.contains(std::string(32, 'b'))) << back.size();    // fewer are in a digest by chance
     const auto came = must(take(here.scope, back));
     const auto again = must(here.scope.derive(came.holds.front(), "came"));
     expect(read(again.directory(), "src/a") == "three\n" && eq(read(again.directory(), "src/deep/b").size(), 300'000uz));
