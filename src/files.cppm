@@ -104,7 +104,7 @@ Result<void> remove_all(const Base& base, std::string_view path);
 Result<void> rename_name(const Base& from, std::string_view a, const Base& to, std::string_view b);
 Result<std::string> read_link(const Base& base, std::string_view path);
 Result<void> make_link(const Base& base, std::string_view path, std::string_view target);
-Result<bool> make_hard_link(const Base& from, std::string_view a, const Base& to, std::string_view b);    // false: cannot here
+Result<bool> make_hard_link(const Base& from, std::string_view a, const Base& to, std::string_view b);    // false: not here, by the volume or by who may
 Result<void> set_executable(const Base& base, std::string_view path, bool executable);
 // The names of a directory, in the order of their bytes.
 using Names = std::vector<std::pair<std::string, Info>>;
@@ -427,7 +427,9 @@ Result<bool> make_hard_link(const Base& from, std::string_view a, const Base& to
     if (!y) return std::unexpected(y.error());
     const int e = kal_fs_hard_link(x->dir, x->name.data(), x->name.size(), y->dir, y->name.data(), y->name.size());
     if (e == kal_ok) return true;
-    if (e == kal_err_not_supported) return false;
+    // A system may let nobody give a file a second name, or not this one, on a volume that has them: Android in the place of an app, Linux where
+    // the file is somebody else's. Whoever asked copies it, and is told where that is refused as well.
+    if (e == kal_err_not_supported || e == kal_err_permission) return false;
     return fail_of(e, "giving a second name", b);
 }
 
