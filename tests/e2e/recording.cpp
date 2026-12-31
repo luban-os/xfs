@@ -518,3 +518,29 @@ E2E Xfs__WhatTheStoreLostIsPutAgainByARecord{"Xfs.WhatTheStoreLostIsPutAgainByAR
     expect(must(scope.record(project.get(), "v")).version == version);
     static_cast<void>(must(scope.derive(version, "agent")));
 }};
+
+// Deeper than a name the system takes at once: what lies there is said, and all of it is removed in a time that grows with the names
+// and not with their square.
+E2E Xfs__ADeepDirectoryIsSaidAndRemoved{"Xfs.ADeepDirectoryIsSaidAndRemoved", tag{"record"}, clause{"XFS-RECORD"}, clause{"XFS-DEEP"}, [] {
+    constexpr int kLevels = 10'000;
+    const Dir top = scratch("deep");
+    make_dirs(top.get(), "tree");
+    write(top.get(), "tree/beside", "b");
+    auto in = must(xfs::open_directory(top.get(), "tree"));
+    for (int i = 0; i < kLevels; ++i) {
+        must(xfs::make_directory(in.get(), "d"));
+        in = must(xfs::open_directory(in.get(), "d"));
+    }
+    write(in.get(), "last", "l");
+    in = {};
+    xfs::History history {xfs::memory_storage()};
+    const auto seen = must(xfs::snapshot(history, top.get(), xfs::everything(), {}));
+    expect(fatal(eq(seen.notes.size(), 1u))) << "what is not recorded is said";
+    expect(seen.notes[0].what.contains("levels deep: not recorded") && seen.notes[0].path.starts_with("tree/d/d/")) << seen.notes[0].what;
+    expect(seen.listing.contains("tree/beside") && seen.listing.contains("tree/d/d") && !seen.listing.contains(seen.notes[0].path));
+    const auto from = std::chrono::steady_clock::now();
+    must(xfs::remove_all(top.get(), "tree"));
+    const auto took = std::chrono::steady_clock::now() - from;
+    expect(must(xfs::list(top.get(), "")).empty());
+    std::println("{} levels were removed in {}", kLevels, std::chrono::duration_cast<std::chrono::milliseconds>(took));
+}};

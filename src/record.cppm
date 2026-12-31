@@ -100,6 +100,9 @@ bool is_kept_from_us(const Error& why) { return why.cause == Cause::not_allowed 
 // How many threads look through the directories of one directory.
 constexpr std::size_t kLookers = 16;
 
+// How deep a version holds directories. The shortest names of more levels are longer than the 4,096 bytes a system takes at once.
+constexpr auto kDeepest = 1024;
+
 struct Seen {
     Info        info;
     std::string target;           // of a link
@@ -123,6 +126,11 @@ Result<void> look_at(Look& look_, const Directory& in, const std::string& name, 
     Seen seen {info, {}, take == Take::present};
     if (take == Take::record && info.node == Node::other) {
         look_.notes.push_back({std::move(path), "a socket, a pipe or a device: not recorded"});
+        return {};
+    }
+    // No program reaches it by its whole name, and looking at each level from the top takes the longer the deeper it lies.
+    if (take == Take::record && info.node == Node::directory && std::ranges::count(path, '/') >= kDeepest) {
+        look_.notes.push_back({std::move(path), std::format("a directory more than {} levels deep: not recorded, nor what it holds", kDeepest)});
         return {};
     }
     if (take == Take::record && info.node == Node::link) {

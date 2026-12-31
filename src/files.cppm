@@ -138,6 +138,7 @@ namespace {
 
 constexpr std::size_t kPiece = 960;    // bytes of a name given to openkal at once
 constexpr std::size_t kName  = 4096;   // bytes of one name of a listing
+constexpr auto        kDeep  = 64;     // levels beneath what is removed, from which on a directory is moved up first
 
 std::size_t piece_limit() { return std::min<std::size_t>(kPiece, kal_fs_max_name()); }
 
@@ -370,6 +371,8 @@ Result<void> remove_all(const Base& base, std::string_view path) {
     };
     // Directories that are still to go, the deepest last; one is removed when it is met again, emptied.
     std::vector<std::pair<std::string, bool>> todo {{std::string{path}, false}};
+    const auto  aside = random_name();
+    std::size_t moved = 0;
     while (!todo.empty()) {
         auto [name, emptied] = std::move(todo.back());
         todo.pop_back();
@@ -383,8 +386,19 @@ Result<void> remove_all(const Base& base, std::string_view path) {
         const auto listed = in(name, [&] { return list(*directory, name); });
         if (!listed) return std::unexpected(listed.error());
         todo.emplace_back(name, true);
+        // Every name is reached from the top. What lies deep is therefore moved up there first, and what it takes grows with
+        // the names alone; where that is not allowed it is removed where it is.
+        const bool deep = std::ranges::count(std::string_view{name}.substr(path.size()), '/') >= kDeep;
+        const auto below = [&](const std::string& child) {
+            auto at = name + "/" + child;
+            if (!deep) return at;
+            const auto up = std::format("{}/{}-{}", path, aside, ++moved);
+            const auto move = [&] { return rename_name(base, at, base, up); };
+            if (in(name, move) || in(at, move)) return up;
+            return at;
+        };
         for (const auto& [child, what] : *listed) {
-            if (what.node == Node::directory) todo.emplace_back(name + "/" + child, false);
+            if (what.node == Node::directory) todo.emplace_back(below(child), false);
             else if (auto removed = in(name, [&] { return remove_name(directory->get(), child); }); !removed) return removed;
         }
     }

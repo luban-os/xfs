@@ -12,6 +12,10 @@ XFS-TREE-ONE-WAY
 # the time what to compile again
 XFS-TREE-TIMES
 
+# a directory deeper than any program reaches by its name is said and not recorded, and is removed in a
+# time that grows with its names
+XFS-DEEP
+
 # what differs between two directories is listed completely and in order, by a walk that does not read
 # the directories that hold the same
 XFS-COMPARE
