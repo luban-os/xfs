@@ -197,6 +197,7 @@ end <objects>
 ```
 
 Whoever writes it leaves out what the other store is said to have: those versions, the ones before them, and what they hold.
+It may leave out the ones before those it holds as well: a version stands without them, as it does where a store has collected them.
 Whoever takes it says how many bytes it may have at most, computes every id again, and refuses a bundle in which an object
 is not what its name says, something named is neither in it nor in the store, or anything comes after the end. The objects
 that came before that was seen stay without a name, and the next `collect` removes them.

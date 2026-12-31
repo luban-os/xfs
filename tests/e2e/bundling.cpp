@@ -19,12 +19,12 @@ struct World {
     xfs::Version record(std::string label) { return must(scope.record(project.get(), std::move(label))).version; }
 };
 
-std::string bundled(xfs::Scope& scope, std::vector<xfs::ContentId> holds, std::vector<xfs::ContentId> has = {}) {
+std::string bundled(xfs::Scope& scope, std::vector<xfs::ContentId> holds, std::vector<xfs::ContentId> has = {}, bool alone = false) {
     std::string out;
     const auto done = must(scope.bundle(holds, has, [&](std::span<const std::byte> bytes) -> xfs::Result<void> {
         out.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
         return {};
-    }));
+    }, alone));
     expect(eq(done.bytes, out.size()));
     return out;
 }
@@ -79,6 +79,34 @@ UTest Xfs__VersionsGoFromOneStoreToAnother{"Xfs.VersionsGoFromOneStoreToAnother"
     expect(read(again.directory(), "src/a") == "three\n" && eq(read(again.directory(), "src/deep/b").size(), 300'000uz));
     // With nothing to send it is a row all the same.
     expect(must(take(here.scope, bundled(there.scope, {third.id}, {third.id}))).holds.front() == third);
+}};
+
+// What a directory was long ago need not go along: two versions of it, and nothing of the ones before and between them.
+UTest Xfs__VersionsGoWithoutThoseBeforeThem{"Xfs.VersionsGoWithoutThoseBeforeThem", clause{"XFS-BUNDLE"}, [] {
+    World here, there;
+    write(here.project.get(), "a", std::string(200'000, 'x'));
+    const auto long_ago = here.record("long ago");
+    write(here.project.get(), "a", "one\n");
+    const auto began = here.record("began");
+    write(here.project.get(), "b", std::string(200'000, 'y'));
+    static_cast<void>(here.record("between"));
+    remove(here.project.get(), "b"), write(here.project.get(), "a", "two\n");
+    const auto now = here.record("now");
+
+    const auto row = bundled(here.scope, {began.id, now.id}, {}, true);
+    expect(row.size() < 3000) << row.size();
+    const auto took = must(take(there.scope, row));
+    expect(eq(took.holds.size(), 2uz) && took.holds[0] == began && took.holds[1] == now);
+    expect(!there.scope.version(long_ago.id));
+    // They are worked on, compared, joined and sent on as any other.
+    must(there.scope.keep("began", began));
+    auto work = must(there.scope.derive(now, "work"));
+    write(work.directory(), "c", "three\n");
+    const auto then = must(work.commit("then")).version;
+    static_cast<void>(must(there.store.collect()));
+    expect(eq(must(there.scope.compare(began, then)).size(), 2uz));
+    expect(must(there.scope.merge(began, began, then, "joined")).conflicts.empty());
+    expect(must(take(here.scope, bundled(there.scope, {then.id}, {began.id, now.id}, true))).holds.front() == then);
 }};
 
 UTest Xfs__ARowThatIsNotWholeNamesNothing{"Xfs.ARowThatIsNotWholeNamesNothing", clause{"XFS-BUNDLE"}, [] {

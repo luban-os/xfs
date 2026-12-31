@@ -76,7 +76,7 @@ openkal
    them, the least lately used going first. xfs has no limits of its own: without them nothing is kept. `Store::laid_out` says what there is
    and what would stay, removing nothing.
 7. `Scope::bundle` writes versions, the ones before them and all they hold as one row of bytes, without what the other
-   store is said to have. `Scope::unbundle` takes at most so many bytes, checks every object against its name and that
+   store is said to have; where they are to go `alone`, without the ones before them. `Scope::unbundle` takes at most so many bytes, checks every object against its name and that
    nothing it names is missing, and only then gives a version a name. Whoever carries the bytes is not xfs's matter.
 
 A file that whoever records may not read is left out of the version, and noted.

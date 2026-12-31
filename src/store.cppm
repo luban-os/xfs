@@ -76,8 +76,8 @@ public:
     Result<void> release(std::string_view name);
     Result<std::vector<std::string>> keeps();    // the names versions are kept by
     // Versions with all they hold as one row of bytes, for another store; what `has` names is there already. And one that came:
-    // its versions, which no branch holds yet, at most so many bytes.
-    Result<Bundled> bundle(std::span<const ContentId> holds, std::span<const ContentId> has, const Sink& out);
+    // its versions, which no branch holds yet, at most so many bytes. `alone`: without the versions before them.
+    Result<Bundled> bundle(std::span<const ContentId> holds, std::span<const ContentId> has, const Sink& out, bool alone = false);
     Result<Unbundled> unbundle(Source& from, std::uint64_t most);
     // The bytes of the contents an entry names, a piece at a time.
     Result<std::unique_ptr<Source>> content(const ContentId& id);
@@ -621,9 +621,9 @@ Result<std::optional<Version>> Scope::kept(std::string_view name) {
 
 Result<void> Scope::release(std::string_view name) { return place_.history->storage().erase(under("kept", name)); }
 
-Result<Bundled> Scope::bundle(std::span<const ContentId> holds, std::span<const ContentId> has, const Sink& out) {
+Result<Bundled> Scope::bundle(std::span<const ContentId> holds, std::span<const ContentId> has, const Sink& out, bool alone) {
     const std::shared_lock adding {place_.history->adding()};    // nothing of it is collected on the way
-    return write_bundle(*place_.history, holds, has, out);
+    return write_bundle(*place_.history, holds, has, out, alone);
 }
 
 Result<Unbundled> Scope::unbundle(Source& from, std::uint64_t most) {

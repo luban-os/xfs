@@ -16,7 +16,8 @@ using Sink = std::function<Result<void>(std::span<const std::byte>)>;
 
 // These versions with all they hold, and those before them as far as the store has them. What `has` names, whoever takes it
 // has already: neither those nor what they hold is written, and a name this store does not know is passed over.
-Result<Bundled> write_bundle(History& history, std::span<const ContentId> holds, std::span<const ContentId> has, const Sink& out);
+// `alone`: of those before them nothing is said; the versions stand there without them, as where a store has collected them.
+Result<Bundled> write_bundle(History& history, std::span<const ContentId> holds, std::span<const ContentId> has, const Sink& out, bool alone = false);
 
 struct Unbundled {
     std::vector<Version> holds;    // in the order they were written; no branch holds them yet
@@ -190,7 +191,7 @@ Result<void> stands(History& history, Shelf shelf, const ContentId& id) {
 
 }  // namespace
 
-Result<Bundled> write_bundle(History& history, std::span<const ContentId> holds, std::span<const ContentId> has, const Sink& out) {
+Result<Bundled> write_bundle(History& history, std::span<const ContentId> holds, std::span<const ContentId> has, const Sink& out, bool alone) {
     Writing w {history, out, {}, {}};
     std::set<ContentId> known;
     for (const auto& id : has) {
@@ -222,7 +223,8 @@ Result<Bundled> write_bundle(History& history, std::span<const ContentId> holds,
         auto version = history.version(id);
         if (!version) return std::unexpected(version.error());
         todo.emplace_back(id, true);
-        for (const auto& parent : std::views::reverse(version->parents)) todo.emplace_back(parent, false);
+        for (const auto& parent : std::views::reverse(version->parents))
+            if (!alone || std::ranges::contains(holds, parent)) todo.emplace_back(parent, false);
         open.emplace(id, std::move(*version));
     }
     std::string head = std::format("{}\n", kBundle);
