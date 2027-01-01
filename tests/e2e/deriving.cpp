@@ -474,6 +474,8 @@ E2E Xfs__AVersionIsCopiedUnlessItIsLarge{"Xfs.AVersionIsCopiedUnlessItIsLarge", 
     }
     const auto large = must(scope.record(w.project.get(), "large")).version;
     expect(must(scope.derive(large, "large")).way() == Way::apart);
+    // Nothing is copied for it, so nothing is copied beforehand.
+    expect(must(scope.prepare(small)) && !must(scope.prepare(large)));
     expect(must(scope.derive(large, "copied", {}, std::nullopt, Way::copy)).way() == Way::copy);
 }};
 

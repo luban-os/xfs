@@ -30,6 +30,7 @@ history and are imported by their names.
 ```
 store
 work, merge, disk
+spare
 laid, writeback, pack, bundle
 record
 history, compare
@@ -108,6 +109,10 @@ bytes is copied into `files/`. A larger one is laid out under `frozen/` to be re
 directory over that whose changes stay in `kept/`; where that is not offered, it is copied. A caller may ask for
 either `Way`.
 
+A copy can be made beforehand (`Scope::prepare`, `spare.cppm`): one for a scope, which the next branch that is to be a copy
+takes by a rename. It is looked through first, and what is not as the branch is to have it is removed or written, so that the
+branch holds what a copy from the store would. [Its form](store.md#a-spare-copy).
+
 How a version is laid out (`lay_shown`, `laid.cppm`): the first time all of it. A later one, where at most
 `kLayerNames` (2,000) names and at most a tenth of all differ from the last one of the scope that was laid out in full,
 is one layer over that: a directory of its own made with the same `kal_fs_dir_apart`, into which only what differs is
@@ -124,6 +129,7 @@ that needs the same is given another of the same contents.
 | Compare a directory with its version | it holds however the directory was made and whatever wrote it | hooks |
 | The system's account says where to look, never what changed | what is there is read and compared as ever; a mark that is not understood means a look at everything | taking the account for the changes |
 | Copy a small version even where apart is offered | in a copy no rename fails, `git mv` neither | always apart |
+| A spare copy only where a caller asks for one | it takes the room of the directory once more, and only a volume that is slow to make files repays that | always, or never |
 | A layer over the last full version | laying out costs what changed, and a branch over it is as any other | layers on layers |
 | Contents, trees, version, then the name | an end at any step leaves every name at a whole version | repair |
 | A conflict is a value beside a whole tree | every side can still be had | markers in files |
@@ -163,7 +169,8 @@ The CI gate (`mtest gate`) fails when a requirement of `tests/ledgers/requiremen
 - Where a volume tells no time of its own of a change, a rewrite that keeps size and modification time is not seen.
 - `write_back` is not atomic over files (ask again to finish one). A store takes one writer and needs file locks.
 - What is not flushed, and the two things done by name alone, where a link can slip in: [store.md](store.md).
-- Kept apart: an overlay on Linux (some volumes), a clone on macOS (APFS); Windows copies every branch.
+- Kept apart: an overlay on Linux (some volumes), a clone on macOS (APFS); Windows copies every branch. There a caller can have
+  a copy made beforehand (`Scope::prepare`), at the price of its room; a branch then costs a look through it and what differs.
 - A program started with a branch kept apart as its directory cannot ask for that directory's path on Linux
   (`getcwd` fails): the handle has no name there.
 - What a client of a server makes for its owner alone (`0600`, `0700`), or says to be so, is told back to it as that for as

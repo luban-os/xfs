@@ -157,3 +157,7 @@ XFS-BUNDLE
 
 # whoever knows what a file is says how two versions of it are made one; where they do not, it is by line
 XFS-MERGE-JOIN
+
+# a copy made before anybody asks for it is what the next branch of its scope begins with: what differs is all that is written,
+# nobody waits for it, and what the branch holds is what a copy made then would hold, whatever became of the spare one
+XFS-SPARE

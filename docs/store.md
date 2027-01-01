@@ -174,6 +174,29 @@ What a layer stands on is collected no sooner than the layer, and a layer that a
 `laid/<scope>/<what>/<name>` is one line, `<what> <tree> <names> <bytes> <made> <used>`: the selection, the tree, how many
 names are shown, about how many bytes it takes, and two times in nanoseconds since 1970. It only saves work.
 
+## A spare copy
+
+`spare/<scope>/` holds a copy of a version made before anybody asked for it (`Scope::prepare`): `lock`, `files/`, `index`
+as a working directory has it, and `state`:
+
+```
+luban-xfs-spare 1
+made <wall> <running>        when it was finished, by the clock of the day and by the one that begins anew with the system
+tree <tree>                  what it shows, as a branch is given it
+what <digest|->              which selection of names it is of
+bytes <n>                    about what it takes
+```
+
+Without `state` it is not finished, and nothing of it is used. The next branch that is to be a copy takes it: `state` is
+removed, `files/` becomes the branch's under that name, is looked through as a working directory is, and each name that is not
+as the branch is to have it is removed or written. So it may be of an earlier version, of another selection of names, or have
+been changed by somebody: the branch holds the same as one copied from the store. Where the two times say that the system may
+have started anew since it was finished, its files are read as well: nothing of it was waited for, and a loss of power can leave
+a file of the right size and time with other bytes.
+
+Nobody waits for one. Where it is being made, where the system refuses it another name because somebody has a file of it
+open, or where anything of it is wrong, the branch is copied from the store.
+
 ## Directories others write into
 
 A directory that is recorded or written into, and a working directory, may be changed by others at any time, who may
