@@ -103,6 +103,9 @@ class WorkingDirectory {
 public:
     // Makes the branch and its directory. The branch is new, or holds `version` and is not open.
     static Result<WorkingDirectory> derive(const Place& place, const Origin& origin);
+    // The spare copy of a scope holds what such a branch would begin with (luban.xfs.spare); `branch` is not asked for. False
+    // where there is none afterwards, as where the branch would be kept apart.
+    static Result<bool> prepare(const Place& place, const Origin& origin, const Keeping& keeping, std::stop_token stop);
     // The one a branch has already. `held`: the branch's directory from whoever it was given to, where that is
     // still in use: a branch made apart cannot be made again then. A branch that was given other contents is
     // opened with what takes them back.
@@ -162,6 +165,8 @@ Result<Directory> freeze(const Place& place, const std::string& scope, const Ver
 }  // namespace luban::xfs
 
 module :private;
+
+import luban.xfs.spare;
 
 namespace luban::xfs {
 
@@ -935,8 +940,20 @@ Result<bool> WorkingDirectory::State::derive_apart(const ContentId& tree) {
     return false;
 }
 
-// The copy: every file of the tree that is shown, written into files/.
+// The copy: every file of the tree that is shown, in files/. Written there, but for what the spare copy of the scope has.
 Result<Cache> WorkingDirectory::State::derive_copy(const ContentId& tree) {
+    {
+        const View view {lists, !volume_has(place.area->get(), kal::fs::case_sensitive)};
+        auto taken = take_spare(*place.history, place.at(), {scope, {}, shown(view)}, tree, at() + "/files");
+        if (!taken) return std::unexpected(taken.error());
+        if (*taken) {
+            auto there = open_directory(place.at(), at() + "/files");
+            if (!there) return std::unexpected(there.error());
+            files = std::move(*there);
+            lists.unplaced = std::move((*taken)->unplaced);
+            return std::move((*taken)->index);
+        }
+    }
     auto made = make_directories(place.at(), at() + "/files");
     if (!made) return std::unexpected(made.error());
     files = std::move(*made);
@@ -947,6 +964,20 @@ Result<Cache> WorkingDirectory::State::derive_copy(const ContentId& tree) {
     if (!placed) return std::unexpected(placed.error());
     lists.unplaced = std::move(placed->unplaced);
     return std::move(placed->index);
+}
+
+Result<bool> WorkingDirectory::prepare(const Place& place, const Origin& origin, const Keeping& keeping, std::stop_token stop) {
+    History& history = *place.history;
+    const Base area = place.at();
+    const auto small = copied_in_a_moment(history, origin.version.tree);
+    if (!small) return std::unexpected(small.error());
+    if (!*small && can_keep_apart(area.directory)) return false;
+    const bool fold = !volume_has(area.directory, kal::fs::case_sensitive);
+    const Lists lists {origin.rules, origin.hidden, {}};
+    const View view {lists, fold};
+    const auto given = give(history, origin.version.tree, origin.filter, shown(view));
+    if (!given) return std::unexpected(given.error());
+    return make_spare(history, area, {origin.scope, asked_of(lists, fold), shown(view)}, given->tree, keeping, std::move(stop));
 }
 
 Result<WorkingDirectory> WorkingDirectory::derive(const Place& place, const Origin& origin) {

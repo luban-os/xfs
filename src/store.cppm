@@ -30,6 +30,7 @@ struct Usage {
     Amount contents, trees, versions;    // what the histories hold, each thing once
     Amount packs;     // the files that hold many of those, with what in them is no longer wanted
     Amount frozen;                       // files of the laid out versions (second names counted again)
+    Amount spare;                        // files of the copies that are there for the next branches
     std::vector<std::pair<std::string, Amount>> working;    // by scope/branch
 };
 
@@ -52,6 +53,13 @@ public:
     // names of the rules are copied from. `way`: how it is made, where that matters to the caller.
     Result<WorkingDirectory> derive(const Version& version, std::string_view branch, const Hidden& hidden = {},
                                     std::optional<kal_dir> carry_from = std::nullopt, std::optional<Way> way = {});
+    // Makes a copy of this version while nobody waits, or brings the one there is to it: the next branch that is to be a copy
+    // begins with that, and only what differs is written then. For a volume that is slow to make files. It takes the room of
+    // the directory once more, and stays as collect() is told; `keeping`, as that is told, so that none is made which would not
+    // stay. False: there is none now, as where a branch of it would be kept apart, or `stop` was asked for. Collecting waits
+    // for it, and whoever derives meanwhile waits for that: `stop` is asked for first.
+    Result<bool> prepare(const Version& version, const Hidden& hidden = {}, std::stop_token stop = {},
+                         const Keeping& keeping = {.bytes = std::numeric_limits<std::uint64_t>::max()});
     // The one a branch has. `held`: its directory, from whoever still has it in use (WorkingDirectory::open).
     Result<WorkingDirectory> working(std::string_view branch, Directory held = {});
     Result<std::vector<Change>> compare(const Version& before, const Version& after);
@@ -76,8 +84,8 @@ public:
     Result<void> release(std::string_view name);
     Result<std::vector<std::string>> keeps();    // the names versions are kept by
     // Versions with all they hold as one row of bytes, for another store; what `has` names is there already. And one that came:
-    // its versions, which no branch holds yet, at most so many bytes.
-    Result<Bundled> bundle(std::span<const ContentId> holds, std::span<const ContentId> has, const Sink& out);
+    // its versions, which no branch holds yet, at most so many bytes. `alone`: without the versions before them.
+    Result<Bundled> bundle(std::span<const ContentId> holds, std::span<const ContentId> has, const Sink& out, bool alone = false);
     Result<Unbundled> unbundle(Source& from, std::uint64_t most);
     // The bytes of the contents an entry names, a piece at a time.
     Result<std::unique_ptr<Source>> content(const ContentId& id);
@@ -108,9 +116,9 @@ public:
     // False, and nothing has changed, where it has one.
     Result<bool> forget(std::string_view scope);
     // Removes what no branch, kept version or working directory needs. Of the laid out versions that no branch reads,
-    // those `keeping` names stay, with what they were made from, for the next laying out.
+    // those `keeping` names stay, with what they were made from, for the next laying out; and of the spare copies.
     Result<Collected> collect(const Keeping& keeping = {});
-    // The laid out versions there are, what they take and which of them collect(keeping) would leave. Nothing is
+    // The laid out versions and the spare copies there are, what they take and which of them collect(keeping) would leave. Nothing is
     // removed.
     Result<std::vector<LaidOut>> laid_out(const Keeping& keeping = {});
     Result<Usage> usage();
@@ -125,6 +133,8 @@ private:
 }  // namespace luban::xfs
 
 module :private;
+
+import luban.xfs.spare;
 
 namespace luban::xfs {
 
@@ -490,6 +500,11 @@ Result<WorkingDirectory> Scope::derive(const Version& version, std::string_view 
     return WorkingDirectory::derive(place_, {name_, *name, version, rules_, hidden, carry_from, way, filter_});
 }
 
+Result<bool> Scope::prepare(const Version& version, const Hidden& hidden, std::stop_token stop, const Keeping& keeping) {
+    const std::shared_lock adding {place_.history->adding()};
+    return WorkingDirectory::prepare(place_, {name_, {}, version, rules_, hidden, {}, {}, filter_}, keeping, std::move(stop));
+}
+
 Result<WorkingDirectory> Scope::working(std::string_view branch, Directory held) {
     const auto name = encoded(branch);
     if (!name) return std::unexpected(name.error());
@@ -621,9 +636,9 @@ Result<std::optional<Version>> Scope::kept(std::string_view name) {
 
 Result<void> Scope::release(std::string_view name) { return place_.history->storage().erase(under("kept", name)); }
 
-Result<Bundled> Scope::bundle(std::span<const ContentId> holds, std::span<const ContentId> has, const Sink& out) {
+Result<Bundled> Scope::bundle(std::span<const ContentId> holds, std::span<const ContentId> has, const Sink& out, bool alone) {
     const std::shared_lock adding {place_.history->adding()};    // nothing of it is collected on the way
-    return write_bundle(*place_.history, holds, has, out);
+    return write_bundle(*place_.history, holds, has, out, alone);
 }
 
 Result<Unbundled> Scope::unbundle(Source& from, std::uint64_t most) {
@@ -709,6 +724,7 @@ Result<bool> Store::forget(std::string_view scope) {
     }
     for (const auto& name : going)
         if (auto gone = storage.erase(name); !gone) return std::unexpected(gone.error());
+    if (auto gone = forget_spare(place_.at(), *part); !gone) return std::unexpected(gone.error());
     memo_->forget(*part);
     return true;
 }
@@ -720,7 +736,19 @@ Result<std::vector<LaidOut>> stock(const Place& place, const Keeping& keeping) {
     const auto laid = working_laid(place);
     if (!laid) return std::unexpected(laid.error());
     const auto read = *laid | std::views::transform(&Laid::name) | std::ranges::to<std::set<std::string>>();
-    return laid_out(*place.history, place.at(), read, keeping);
+    const auto made = spares(place.at());
+    if (!made) return std::unexpected(made.error());
+    std::set<std::string, std::less<>> known;
+    for (const auto root : kRoots) {
+        const auto names = place.history->storage().names(root);
+        if (!names) return std::unexpected(names.error());
+        for (const auto& name : *names) known.emplace(scope_in(root, name));
+    }
+    // That of a scope which was forgotten while somebody had it in hand is of no time, as one that was not finished.
+    auto also = *made | std::views::transform([&known](const Spare& s) {
+        return LaidOut{.scope = s.scope, .name = s.name, .tree = s.tree, .bytes = s.bytes, .used_ns = known.contains(s.scope) ? s.made_ns : 0, .spare = true};
+    }) | std::ranges::to<std::vector>();
+    return laid_out(*place.history, place.at(), read, keeping, std::move(also));
 }
 
 // What the laid out versions that stay were made from, so that the next one can be told from them. One whose history
@@ -728,7 +756,8 @@ Result<std::vector<LaidOut>> stock(const Place& place, const Keeping& keeping) {
 void mark_kept(History& history, std::vector<LaidOut>& all, Marks& marks) {
     std::set<std::string> lost;
     for (auto& entry : all) {
-        if (!entry.stays || entry.in_use) continue;
+        // A spare is told from the next version by what is in it, and needs nothing of the store for that.
+        if (!entry.stays || entry.in_use || entry.spare) continue;
         Marks one;
         if (!mark_tree(history, entry.tree, one)) {
             entry.stays = false;
@@ -811,6 +840,9 @@ Result<Usage> Store::usage() {
     const auto frozen = files_beneath(area, "frozen");
     if (!frozen) return std::unexpected(frozen.error());
     out.frozen = *frozen;
+    const auto spare = files_beneath(area, "spare");
+    if (!spare) return std::unexpected(spare.error());
+    out.spare = *spare;
     const auto working = working_directories(place_.at());
     if (!working) return std::unexpected(working.error());
     for (const auto& [scope, branch] : *working) {

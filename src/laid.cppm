@@ -20,9 +20,22 @@ struct Placed {
     Cache                    index;
     std::vector<std::string> unplaced;
 };
+// What a directory holds already, and what was noted of its files.
+struct Found {
+    Listing listing;
+    Cache   index;
+};
 // Lays out what `wanted` takes of a listing in an empty directory that nobody else has yet. A name the volume cannot
-// hold beside another is left out and said. `linked`: a file may be a second name of what the store holds.
-Result<Placed> lay_out(History& history, const Listing& listing, const Base& into, const Wanted& wanted, bool linked);
+// hold beside another is left out and said. `linked`: a file may be a second name of what the store holds. `there`: the
+// directory is not empty but holds this, of which clear_others() left what stays; two names of it that the volume takes
+// for one are refused then. Whoever asks for `stop` is answered by a failure.
+Result<Placed> lay_out(History& history, const Listing& listing, const Base& into, const Wanted& wanted, bool linked,
+                       const Found* there = nullptr, std::stop_token stop = {});
+// Removes what is there and not as the listing has it.
+Result<void> clear_others(const Base& into, const Found& there, const Listing& listing, const Wanted& wanted);
+
+// What a file takes of a volume, roughly: whole blocks.
+std::uint64_t room_of(std::uint64_t size);
 
 // For whom a version is laid out, and what of it: `what` tells `wanted` from any other that may be asked of a tree.
 struct Showing {
@@ -60,6 +73,7 @@ struct Keeping {
     std::chrono::nanoseconds age { 0 };               // what was not used for longer goes; nought: nothing is kept
     std::uint64_t            bytes { 0 };             // what is kept takes no more than this
     std::uint32_t            of_free_percent { 0 };   // nor more than this much of what the volume has free without it; nought: that is not asked
+    bool                     spares { false };        // the spare copies as well (luban.xfs.spare); else they go
 };
 
 struct LaidOut {
@@ -69,17 +83,22 @@ struct LaidOut {
     std::uint64_t bytes { 0 };       // about what it takes of the volume
     std::int64_t  used_ns { 0 };     // since 1970
     bool          layer { false };
+    bool          spare { false };   // not laid out to be read: the copy the next branch begins with
     bool          in_use { false };  // a branch reads it, or a program, or a layer that is in use stands on it
     bool          stays { false };   // what is in use, and what `Keeping` leaves
 };
 
 // Every laid out version there is and what becomes of it: of each scope, and of each selection of names it shows, the
 // full one laid out last and the layer on it used last stay, within the limits; the least lately used goes first. `read`:
-// those the branches read. Nothing is removed. The scopes are encoded.
+// those the branches read. `spares`: the spare copies, which are held to the same limits. Nothing is removed. The scopes
+// are encoded.
 Result<std::vector<LaidOut>> laid_out(History& history, const Base& area, const std::set<std::string>& read,
-                                      const Keeping& keeping);
+                                      const Keeping& keeping, std::vector<LaidOut> spares = {});
 // Removes those of `all` that do not stay, and what was noted of them.
 Result<void> clear_laid(History& history, const Base& area, const std::vector<LaidOut>& all);
+
+// How much `Keeping` leaves of what is kept on a volume, of which `ours` is held or about to go.
+std::uint64_t most_of(const Keeping& keeping, kal_dir volume, std::uint64_t ours);
 
 }  // namespace luban::xfs
 
@@ -178,9 +197,6 @@ struct Full {
     std::uint64_t names { 0 };
     std::uint64_t bytes { 0 };
 };
-
-// What a file takes of a volume, roughly: whole blocks.
-std::uint64_t room_of(std::uint64_t size) { return (size + 4095) / 4096 * 4096; }
 
 Result<Full> lay_full(History& history, const Base& area, const ContentId& tree, const Wanted& wanted) {
     auto listing = history.listing(tree);
@@ -534,9 +550,7 @@ void bound(std::map<std::string, LaidOut>& all, const Keeping& keeping, kal_dir 
         return std::tuple{a->used_ns, !a->layer, std::string_view{a->name}}
              < std::tuple{b->used_ns, !b->layer, std::string_view{b->name}};
     });
-    std::uint64_t whole = 0, available = 0, most = keeping.bytes;
-    if (keeping.of_free_percent != 0 && kal_fs_capacity(volume, &whole, &available) == kal_ok)
-        most = std::min(most, (available + freed + total) / 100 * std::min<std::uint64_t>(keeping.of_free_percent, 100));
+    const auto most = most_of(keeping, volume, freed + total);
     const auto old = now_ns() - keeping.age.count();
     const auto leave = [&](LaidOut& one) {
         if (!one.stays || one.in_use) return;
@@ -584,12 +598,49 @@ Result<Directory> apart_over(kal_dir base, const Base& area, const std::string& 
     return Directory{out};
 }
 
-Result<Placed> lay_out(History& history, const Listing& listing, const Base& into, const Wanted& wanted, bool linked) {
+std::uint64_t room_of(std::uint64_t size) { return (size + 4095) / 4096 * 4096; }
+
+std::uint64_t most_of(const Keeping& keeping, kal_dir volume, std::uint64_t ours) {
+    std::uint64_t whole = 0, available = 0;
+    if (kal_fs_capacity(volume, &whole, &available) != kal_ok) return keeping.bytes;
+    const auto free = available + ours;
+    return std::min(keeping.bytes, keeping.of_free_percent == 0 ? free : free / 100 * std::min<std::uint64_t>(keeping.of_free_percent, 100));
+}
+
+namespace {
+
+bool stays(const Found* there, const std::string& path, const Entry& entry) {
+    if (!there) return false;
+    const auto at = there->listing.find(path);
+    return at != there->listing.end() && at->second == entry;
+}
+
+}  // namespace
+
+Result<void> clear_others(const Base& into, const Found& there, const Listing& listing, const Wanted& wanted) {
+    // Each directory after what it holds.
+    std::vector<const std::string*> files, directories;
+    for (const auto& [path, entry] : there.listing) {
+        const auto at = listing.find(path);
+        if (at != listing.end() && at->second == entry && wanted(path, entry.kind)) continue;
+        (entry.kind == Kind::directory ? directories : files).push_back(&path);
+    }
+    if (auto gone = in_parallel(files.size(), [&](std::size_t i) { return remove_name(into, *files[i]); }); !gone) return gone;
+    for (const auto* path : std::views::reverse(directories))
+        if (auto gone = remove_name(into, *path); !gone) return gone;
+    return {};
+}
+
+Result<Placed> lay_out(History& history, const Listing& listing, const Base& into, const Wanted& wanted, bool linked,
+                       const Found* there, std::stop_token stop) {
     Placed out;
     const bool fold  = !volume_has(into.directory, kal::fs::case_sensitive);
     const bool links = volume_has(into.directory, kal::fs::make_links);
     std::set<std::string> names, missing;
     std::vector<std::pair<const std::string*, const Entry*>> files;
+    const auto noted = [&](const std::string& path) {
+        if (const auto at = there->index.find(path); at != there->index.end()) out.index.insert(*at);
+    };
     for (const auto& [path, entry] : listing) {
         const auto slash = path.rfind('/');
         if (slash != path.npos && missing.contains(path.substr(0, slash))) {
@@ -599,13 +650,14 @@ Result<Placed> lay_out(History& history, const Listing& listing, const Base& int
         if (!wanted(path, entry.kind)) continue;
         Result<void> made {};
         if (fold && !names.insert(folded(path)).second) made = fail(Cause::exists, path);
+        else if (stays(there, path, entry)) noted(path);
         else if (entry.kind == Kind::file) files.emplace_back(&path, &entry);
         else if (entry.kind == Kind::link && !links) made = fail(Cause::invalid, "no links here");
         else made = place_name(history, into, path, entry);
         if (made) continue;
         // A volume that holds links may refuse to make them for this program.
         const bool refused_link = entry.kind == Kind::link && made.error().cause == Cause::not_allowed;
-        if (!not_held(made.error()) && !refused_link) return std::unexpected(made.error());
+        if ((!not_held(made.error()) && !refused_link) || (there && made.error().cause == Cause::exists)) return std::unexpected(made.error());
         missing.insert(path);
         out.unplaced.push_back(path);
     }
@@ -617,9 +669,10 @@ Result<Placed> lay_out(History& history, const Listing& listing, const Base& int
     std::vector<std::optional<Cached>> placed(files.size());
     std::vector<char> refused(files.size(), 0);
     const auto all = in_parallel(files.size(), [&](std::size_t i) -> Result<void> {
+        if (stop.stop_requested()) return fail(Cause::busy, "it was asked to stop");
         auto one = place_file(history, into, *files[i].first, *files[i].second, link[i] != 0);
         if (!one) {
-            if (!not_held(one.error())) return std::unexpected(one.error());
+            if (!not_held(one.error()) || (there && one.error().cause == Cause::exists)) return std::unexpected(one.error());
             refused[i] = 1;
         } else {
             placed[i] = std::move(*one);
@@ -723,16 +776,16 @@ Result<Shown> shown_by(History& history, const Base& area, const Showing& showin
 }
 
 Result<std::vector<LaidOut>> laid_out(History& history, const Base& area, const std::set<std::string>& read,
-                                      const Keeping& keeping) {
+                                      const Keeping& keeping, std::vector<LaidOut> spares) {
     const std::lock_guard one {history.laying_out()};
     const auto frozen = look(area, "frozen");
     if (!frozen) return std::unexpected(frozen.error());
-    if (frozen->node != Node::directory) return std::vector<LaidOut>{};
-    const auto names = list(area, "frozen");
+    const auto names = frozen->node == Node::directory ? list(area, "frozen") : Result<Names>{};
     if (!names) return std::unexpected(names.error());
     // What this store holds open is not in use for that.
     history.layers().clear();
     std::map<std::string, LaidOut> all;
+    for (auto& spare : spares) all.emplace(spare.name, std::move(spare));
     for (const auto& [file, _] : *names) {
         const auto name = std::string{kFrozen} + file;
         LaidOut entry {{}, name, tree_of_laid(name).value_or(ContentId{})};
@@ -761,6 +814,8 @@ Result<std::vector<LaidOut>> laid_out(History& history, const Base& area, const 
         const auto last = last_of(area, *records, all);
         if (!last) return std::unexpected(last.error());
         for (const auto& name : *last) all.at(name).stays = true;
+        for (auto& [_, entry] : all)
+            if (entry.spare) entry.stays = keeping.spares;
         bound(all, keeping, area.directory);
     }
     return all | std::views::values | std::ranges::to<std::vector>();

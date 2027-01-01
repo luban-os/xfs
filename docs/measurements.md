@@ -37,6 +37,15 @@ without the operation (okrun 0.10.0) and under one with it, one after the other,
 | changes, none, of a branch kept apart | 56, 57 | 2.8, 3.1 |
 | commit, one file changed | 199, 164 | 10.6, 10.9 |
 
+**Where a copy was made beforehand** (`Scope::prepare`), 2,000 files of 1 KiB on GitHub's machines of four systems, as an image; medians of
+5 calls, ms. The time to make the spare copy is that of a copy, and nobody waits for it.
+
+| Operation | Linux x86_64 | Linux aarch64 | macOS | Windows |
+|---|---|---|---|---|
+| derive, a copy | 78 | 113 | 280 | 1,048 |
+| derive, a copy, with a spare one there | 36 | 83 | 90 | 142 |
+| derive, kept apart, over a version already laid out | 2 | 3 | 28 | a copy |
+
 What still costs what the project holds, and not what changed: every record of a directory that is not a branch kept apart,
 and `changes` and commit of one where the system does not say what was changed, look at every directory and file; a
 record or commit that finds a change looks until two looks agree and writes the note of the whole directory again; the
