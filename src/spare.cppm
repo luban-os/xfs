@@ -17,8 +17,10 @@ struct Spare {
 };
 
 // The spare of a scope holds what `showing` takes of a tree: one that is there is brought to it, else it is made. False
-// where there is none afterwards: somebody else has it in hand, this volume cannot hold all of it, or `stop` was asked for.
-Result<bool> make_spare(History& history, const Base& area, const Showing& showing, const ContentId& tree, std::stop_token stop);
+// where there is none afterwards: somebody else has it in hand, this volume cannot hold all of it, it would take more than
+// `keeping` leaves, or `stop` was asked for.
+Result<bool> make_spare(History& history, const Base& area, const Showing& showing, const ContentId& tree, const Keeping& keeping,
+                        std::stop_token stop);
 
 // The spare of a scope as the directory `to`, which is not there yet, holding what `showing` takes of a tree. Nothing
 // where there is no spare that can be had: then nothing is at `to`, and a copy is made as ever.
@@ -27,6 +29,9 @@ Result<std::optional<Placed>> take_spare(History& history, const Base& area, con
 
 // The spares there are. What is left of one that was not finished is among them, of no time.
 Result<std::vector<Spare>> spares(const Base& area);
+
+// The spare of a scope that is forgotten goes with it. One that somebody has in hand goes when it is collected.
+Result<void> forget_spare(const Base& area, const std::string& scope);
 
 }  // namespace luban::xfs
 
@@ -170,7 +175,8 @@ std::string digest_of(const std::string& what) { return what.empty() ? "-" : Con
 
 }  // namespace
 
-Result<bool> make_spare(History& history, const Base& area, const Showing& showing, const ContentId& tree, std::stop_token stop) {
+Result<bool> make_spare(History& history, const Base& area, const Showing& showing, const ContentId& tree, const Keeping& keeping,
+                        std::stop_token stop) {
     const auto home = home_of(showing.scope);
     if (auto made = make_directories(area, home); !made) return std::unexpected(made.error());
     const auto held = in_hand(area, home);
@@ -183,15 +189,21 @@ Result<bool> make_spare(History& history, const Base& area, const Showing& showi
     const auto listing = history.listing(tree);
     if (!listing) return std::unexpected(listing.error());
 
+    State state {{}, tree, what, 0};
+    for (const auto& [path, entry] : *listing)
+        if (entry.kind == Kind::file && showing.wanted(path, entry.kind)) state.bytes += room_of(entry.size);
+    // Nobody asked for the room it takes: it is known before a file is written.
+    const bool fits = state.bytes <= most_of(keeping, area.directory, *was ? (*was)->bytes : 0);
+
     const auto files = home + "/files";
     std::optional<Placed> placed;
-    if (*was) {
+    if (*was && fits) {
         if (auto gone = remove_name(area, home + "/state"); !gone) return std::unexpected(gone.error());
         const auto there = found_in(history, area, home, files, started_since((*was)->made));
         auto now = there ? brought_to(history, area, showing, *listing, files, *there, stop) : Result<Placed>{std::unexpected(there.error())};
         if (now) placed = std::move(*now);
     }
-    if (!placed && !stop.stop_requested()) {
+    if (!placed && fits && !stop.stop_requested()) {
         if (auto gone = cleared(area, home); !gone) return std::unexpected(gone.error());
         auto into = make_directories(area, files);
         if (!into) return std::unexpected(into.error());
@@ -206,9 +218,7 @@ Result<bool> make_spare(History& history, const Base& area, const Showing& showi
         if (auto gone = cleared(area, home); !gone) return std::unexpected(gone.error());
         return false;
     }
-    State state {Moment::now(), tree, what, 0};
-    for (const auto& [path, entry] : *listing)
-        if (entry.kind == Kind::file && showing.wanted(path, entry.kind)) state.bytes += room_of(entry.size);
+    state.made = Moment::now();
     if (auto written = write_text(area, home + "/index", encode_cache(placed->index), false); !written) return std::unexpected(written.error());
     if (auto written = write_text(area, home + "/state.new", encode(state), false); !written) return std::unexpected(written.error());
     if (auto named = rename_name(area, home + "/state.new", area, home + "/state"); !named) return std::unexpected(named.error());
@@ -217,29 +227,40 @@ Result<bool> make_spare(History& history, const Base& area, const Showing& showi
 
 Result<std::optional<Placed>> take_spare(History& history, const Base& area, const Showing& showing, const ContentId& tree,
                                          const std::string& to) {
+    // Whatever is the matter with a spare is no matter of the branch's: it is a copy as ever then.
     const auto home = home_of(showing.scope);
     const auto was  = state_of(area, home);
-    if (!was) return std::unexpected(was.error());
-    if (!*was) return std::nullopt;
+    if (!was || !*was) return std::nullopt;
     const auto held = in_hand(area, home);
-    if (!held) return std::unexpected(held.error());
-    if (!*held) return std::nullopt;
+    if (!held || !*held) return std::nullopt;
     // Again, now that nobody else has it.
     const auto state = state_of(area, home);
-    if (!state) return std::unexpected(state.error());
-    if (!*state) return std::nullopt;
+    if (!state || !*state) return std::nullopt;
     const auto listing = history.listing(tree);
     if (!listing) return std::unexpected(listing.error());
-    if (auto gone = remove_name(area, home + "/state"); !gone) return std::unexpected(gone.error());
+    if (!remove_name(area, home + "/state")) return std::nullopt;
     // Somebody may have a file of it open, as what looks for harmful programs does: some systems give its directory no other name then.
     if (auto named = rename_name(area, home + "/files", area, to); !named) return std::nullopt;
     const auto there = found_in(history, area, home, to, started_since((*state)->made));
-    if (auto gone = remove_name(area, home + "/index"); !gone) return std::unexpected(gone.error());
+    static_cast<void>(remove_name(area, home + "/index"));    // without a state it says nothing
     if (there)
         if (auto placed = brought_to(history, area, showing, *listing, to, *there, {})) return std::optional{std::move(*placed)};
-    // Whatever was the matter with it, a copy is made from the store.
     if (auto gone = remove_all(area, to); !gone) return std::unexpected(gone.error());
     return std::nullopt;
+}
+
+Result<void> forget_spare(const Base& area, const std::string& scope) {
+    const auto home = home_of(scope);
+    const auto info = look(area, home);
+    if (!info) return std::unexpected(info.error());
+    if (info->node == Node::absent) return {};
+    {
+        const auto held = in_hand(area, home);
+        if (!held) return std::unexpected(held.error());
+        if (!*held) return {};
+        if (auto gone = cleared(area, home); !gone) return gone;
+    }
+    return remove_all(area, home);
 }
 
 Result<std::vector<Spare>> spares(const Base& area) {

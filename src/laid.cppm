@@ -97,6 +97,9 @@ Result<std::vector<LaidOut>> laid_out(History& history, const Base& area, const 
 // Removes those of `all` that do not stay, and what was noted of them.
 Result<void> clear_laid(History& history, const Base& area, const std::vector<LaidOut>& all);
 
+// How much `Keeping` leaves of what is kept on a volume, of which `ours` is held or about to go.
+std::uint64_t most_of(const Keeping& keeping, kal_dir volume, std::uint64_t ours);
+
 }  // namespace luban::xfs
 
 module :private;
@@ -547,9 +550,7 @@ void bound(std::map<std::string, LaidOut>& all, const Keeping& keeping, kal_dir 
         return std::tuple{a->used_ns, !a->layer, std::string_view{a->name}}
              < std::tuple{b->used_ns, !b->layer, std::string_view{b->name}};
     });
-    std::uint64_t whole = 0, available = 0, most = keeping.bytes;
-    if (keeping.of_free_percent != 0 && kal_fs_capacity(volume, &whole, &available) == kal_ok)
-        most = std::min(most, (available + freed + total) / 100 * std::min<std::uint64_t>(keeping.of_free_percent, 100));
+    const auto most = most_of(keeping, volume, freed + total);
     const auto old = now_ns() - keeping.age.count();
     const auto leave = [&](LaidOut& one) {
         if (!one.stays || one.in_use) return;
@@ -598,6 +599,13 @@ Result<Directory> apart_over(kal_dir base, const Base& area, const std::string& 
 }
 
 std::uint64_t room_of(std::uint64_t size) { return (size + 4095) / 4096 * 4096; }
+
+std::uint64_t most_of(const Keeping& keeping, kal_dir volume, std::uint64_t ours) {
+    std::uint64_t whole = 0, available = 0;
+    if (kal_fs_capacity(volume, &whole, &available) != kal_ok) return keeping.bytes;
+    const auto free = available + ours;
+    return std::min(keeping.bytes, keeping.of_free_percent == 0 ? free : free / 100 * std::min<std::uint64_t>(keeping.of_free_percent, 100));
+}
 
 namespace {
 

@@ -121,6 +121,9 @@ E2E Xfs__ASpareIsLookedAtBeforeItIsUsed{"Xfs.ASpareIsLookedAtBeforeItIsUsed", ta
     expect(begun("three") == as_it_is);
     expect(must(w.scope().prepare(version)));
     expect(begun("four") == as_it_is);
+    expect(must(w.scope().prepare(version)));
+    remove(w.store_at.get(), w.spare() + "/index");
+    expect(begun("five") == as_it_is);
 }};
 
 // Nothing a branch is not to see is in it, whoever the spare copy was made for.
@@ -199,6 +202,33 @@ E2E Xfs__ASpareStaysAsTheCallerSays{"Xfs.ASpareStaysAsTheCallerSays", tag{"spare
     expect(eq(w.placed(), before));
     expect(must(w.scope().prepare(version)));
     static_cast<void>(must(w.store.collect()));
+    expect(!there(w.store_at.get(), w.spare()));
+}};
+
+// Nobody asked for the room it takes, so none is written that would not stay; and it goes with what it is of.
+E2E Xfs__ASpareTakesNoMoreThanItMayAndGoesWithItsScope{"Xfs.ASpareTakesNoMoreThanItMayAndGoesWithItsScope", tag{"spare"}, clause{"XFS-SPARE"}, [] {
+    World w;
+    fill(w.project.get(), 40);
+    const auto version = w.record();
+    const xfs::Keeping little {.age = std::chrono::days{7}, .bytes = 39 * 4096, .of_free_percent = 0, .spares = true};
+    expect(!must(w.scope().prepare(version, {}, {}, little)));
+    expect(eq(w.placed(), 0u) && !there(w.store_at.get(), w.spare() + "/files"));
+    auto enough = little;
+    enough.bytes = 40 * 4096;
+    expect(must(w.scope().prepare(version, {}, {}, enough)));
+    write(w.project.get(), "more", "more");
+    expect(!must(w.scope().prepare(w.record(), {}, {}, enough)) && !there(w.store_at.get(), w.spare() + "/files")) << "nor does the one before stay";
+
+    expect(must(w.scope().prepare(version)));
+    const auto state = read(w.store_at.get(), w.spare() + "/state");
+    expect(must(w.store.forget("project")));
+    expect(!there(w.store_at.get(), w.spare()));
+    // One that somebody had in hand then, and finished.
+    make_dirs(w.store_at.get(), w.spare() + "/files");
+    write(w.store_at.get(), w.spare() + "/files/f", "file");
+    write(w.store_at.get(), w.spare() + "/state", state);
+    enough.bytes = std::uint64_t{10} << 30;
+    static_cast<void>(must(w.store.collect(enough)));
     expect(!there(w.store_at.get(), w.spare()));
 }};
 

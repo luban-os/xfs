@@ -55,9 +55,11 @@ public:
                                     std::optional<kal_dir> carry_from = std::nullopt, std::optional<Way> way = {});
     // Makes a copy of this version while nobody waits, or brings the one there is to it: the next branch that is to be a copy
     // begins with that, and only what differs is written then. For a volume that is slow to make files. It takes the room of
-    // the directory once more, and stays as collect() is told. False: there is none now, as where a branch of it would be
-    // kept apart, or `stop` was asked for.
-    Result<bool> prepare(const Version& version, const Hidden& hidden = {}, std::stop_token stop = {});
+    // the directory once more, and stays as collect() is told; `keeping`, as that is told, so that none is made which would not
+    // stay. False: there is none now, as where a branch of it would be kept apart, or `stop` was asked for. Collecting waits
+    // for it, and whoever derives meanwhile waits for that: `stop` is asked for first.
+    Result<bool> prepare(const Version& version, const Hidden& hidden = {}, std::stop_token stop = {},
+                         const Keeping& keeping = {.bytes = std::numeric_limits<std::uint64_t>::max()});
     // The one a branch has. `held`: its directory, from whoever still has it in use (WorkingDirectory::open).
     Result<WorkingDirectory> working(std::string_view branch, Directory held = {});
     Result<std::vector<Change>> compare(const Version& before, const Version& after);
@@ -498,9 +500,9 @@ Result<WorkingDirectory> Scope::derive(const Version& version, std::string_view 
     return WorkingDirectory::derive(place_, {name_, *name, version, rules_, hidden, carry_from, way, filter_});
 }
 
-Result<bool> Scope::prepare(const Version& version, const Hidden& hidden, std::stop_token stop) {
+Result<bool> Scope::prepare(const Version& version, const Hidden& hidden, std::stop_token stop, const Keeping& keeping) {
     const std::shared_lock adding {place_.history->adding()};
-    return WorkingDirectory::prepare(place_, {name_, {}, version, rules_, hidden, {}, {}, filter_}, std::move(stop));
+    return WorkingDirectory::prepare(place_, {name_, {}, version, rules_, hidden, {}, {}, filter_}, keeping, std::move(stop));
 }
 
 Result<WorkingDirectory> Scope::working(std::string_view branch, Directory held) {
@@ -722,6 +724,7 @@ Result<bool> Store::forget(std::string_view scope) {
     }
     for (const auto& name : going)
         if (auto gone = storage.erase(name); !gone) return std::unexpected(gone.error());
+    if (auto gone = forget_spare(place_.at(), *part); !gone) return std::unexpected(gone.error());
     memo_->forget(*part);
     return true;
 }
@@ -735,8 +738,15 @@ Result<std::vector<LaidOut>> stock(const Place& place, const Keeping& keeping) {
     const auto read = *laid | std::views::transform(&Laid::name) | std::ranges::to<std::set<std::string>>();
     const auto made = spares(place.at());
     if (!made) return std::unexpected(made.error());
-    auto also = *made | std::views::transform([](const Spare& s) {
-        return LaidOut{.scope = s.scope, .name = s.name, .tree = s.tree, .bytes = s.bytes, .used_ns = s.made_ns, .spare = true};
+    std::set<std::string, std::less<>> known;
+    for (const auto root : kRoots) {
+        const auto names = place.history->storage().names(root);
+        if (!names) return std::unexpected(names.error());
+        for (const auto& name : *names) known.emplace(scope_in(root, name));
+    }
+    // That of a scope which was forgotten while somebody had it in hand is of no time, as one that was not finished.
+    auto also = *made | std::views::transform([&known](const Spare& s) {
+        return LaidOut{.scope = s.scope, .name = s.name, .tree = s.tree, .bytes = s.bytes, .used_ns = known.contains(s.scope) ? s.made_ns : 0, .spare = true};
     }) | std::ranges::to<std::vector>();
     return laid_out(*place.history, place.at(), read, keeping, std::move(also));
 }

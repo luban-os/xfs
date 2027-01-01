@@ -105,7 +105,7 @@ public:
     static Result<WorkingDirectory> derive(const Place& place, const Origin& origin);
     // The spare copy of a scope holds what such a branch would begin with (luban.xfs.spare); `branch` is not asked for. False
     // where there is none afterwards, as where the branch would be kept apart.
-    static Result<bool> prepare(const Place& place, const Origin& origin, std::stop_token stop);
+    static Result<bool> prepare(const Place& place, const Origin& origin, const Keeping& keeping, std::stop_token stop);
     // The one a branch has already. `held`: the branch's directory from whoever it was given to, where that is
     // still in use: a branch made apart cannot be made again then. A branch that was given other contents is
     // opened with what takes them back.
@@ -966,7 +966,7 @@ Result<Cache> WorkingDirectory::State::derive_copy(const ContentId& tree) {
     return std::move(placed->index);
 }
 
-Result<bool> WorkingDirectory::prepare(const Place& place, const Origin& origin, std::stop_token stop) {
+Result<bool> WorkingDirectory::prepare(const Place& place, const Origin& origin, const Keeping& keeping, std::stop_token stop) {
     History& history = *place.history;
     const Base area = place.at();
     const auto small = copied_in_a_moment(history, origin.version.tree);
@@ -977,7 +977,7 @@ Result<bool> WorkingDirectory::prepare(const Place& place, const Origin& origin,
     const View view {lists, fold};
     const auto given = give(history, origin.version.tree, origin.filter, shown(view));
     if (!given) return std::unexpected(given.error());
-    return make_spare(history, area, {origin.scope, asked_of(lists, fold), shown(view)}, given->tree, std::move(stop));
+    return make_spare(history, area, {origin.scope, asked_of(lists, fold), shown(view)}, given->tree, keeping, std::move(stop));
 }
 
 Result<WorkingDirectory> WorkingDirectory::derive(const Place& place, const Origin& origin) {

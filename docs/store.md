@@ -197,6 +197,10 @@ a file of the right size and time with other bytes.
 Nobody waits for one. Where it is being made, where the system refuses it another name because somebody has a file of it
 open, or where anything of it is wrong, the branch is copied from the store.
 
+How much it takes is known before a file of it is written: one that would be more than the caller keeps (`Keeping`), or than the
+volume has free, is not made, and the one before it goes. It is removed with its scope (`Store::forget`), and `collect` removes one
+whose scope is not there any more.
+
 ## Directories others write into
 
 A directory that is recorded or written into, and a working directory, may be changed by others at any time, who may
