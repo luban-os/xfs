@@ -81,3 +81,15 @@ the tests; `kFiles` there is the number of files.
 
 Of merges: a directory with one for each (`base`, `ours`, `theirs`, `result`, `git`, `about`), and the image of
 `plugins/data/tests/test_merges.cpp` started with `XFS_MERGES=<directory>`.
+
+## Large files
+
+Every content is named by its SHA-256, by the processor's own instructions since January 2027. Recording into a new store on Linux (i9-13900K, an NVMe disk),
+medians:
+
+| | Before | Since |
+|---|---|---|
+| a build's output, 4,174 files of 662 MB together | 1.93 s, 3.06 s of processor | 1.62 s, 1.29 s of processor |
+| four files of 200 MB | 3.49 s | 1.87 s |
+
+An image on AArch64 cannot ask which instructions its processor has, and takes the rounds written out.
