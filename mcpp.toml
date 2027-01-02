@@ -38,6 +38,8 @@ discover = ["tests/**/*.cpp", "!tests/support/**"]
 [dependencies]
 # 0.27.4: a directory whose changes are kept apart, and when a node was changed.
 mcpplibs.openkal = ">=0.27.4, <0.28.0"
+# SHA-256 by the processor's own instructions. By its commit until it is in the index.
+luban.sha = { git = "https://github.com/luban-os/base.git", rev = "e9b0e9371c9fc391aa9b112efbf9d6f2840ea752" }
 
 [target.linux.dependencies]
 mcpplibs.openkal-linux = ">=0.28.7, <0.29.0"

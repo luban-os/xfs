@@ -1,10 +1,12 @@
 # What this repository may import and depend on (AGENTS.md, tools/lint.py): the standards and general
-# libraries. Never luban, subos, mvm or ohal: luban puts them together.
+# libraries, `luban.sha` among them, which asks for no more than the standard one. Never luban, subos, mvm or ohal: luban puts them together.
 import std
 import std.*
 import mcpplibs.*
 import openkal
 import openkal.*
+import luban.sha.*
+depend luban.sha
 depend mcpplibs.*
 depend openkal
 depend openkal-*
